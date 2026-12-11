@@ -1,9 +1,11 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type {
   VisionAnalysisInput,
   VisionAnalysisResult,
   VisionLanguageProvider,
 } from './visionProvider.js';
+
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 const SYSTEM_INSTRUCTION = [
   'You are a visual assistant for a person who is blind or visually impaired.',
@@ -60,12 +62,21 @@ function buildConversationBlock(input: VisionAnalysisInput): string {
     return '';
   }
 
-  const lines = input.conversationHistory.slice(-8).map((turn) => {
+  const lines = input.conversationHistory.slice(-6).map((turn) => {
     const speaker = turn.role === 'user' ? 'User' : 'Assistant';
     return `${speaker}: ${turn.text}`;
   });
 
   return `Recent conversation about this same image:\n${lines.join('\n')}`;
+}
+
+function getFastThinkingLevel(model: string): ThinkingLevel {
+  const lower = model.toLowerCase();
+  // gemini-3.8-flash and gemini-4-* do not support minimal thinking and require low+.
+  if (lower.includes('3.8') || lower.includes('gemini-4')) {
+    return ThinkingLevel.LOW;
+  }
+  return ThinkingLevel.MINIMAL;
 }
 
 export class GeminiVisionProvider implements VisionLanguageProvider {
@@ -75,10 +86,10 @@ export class GeminiVisionProvider implements VisionLanguageProvider {
 
   constructor(
     apiKey: string | undefined = process.env.GEMINI_API_KEY,
-    model: string = process.env.GEMINI_MODEL || 'gemini-3.8-flash'
+    model: string = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL
   ) {
     this.apiKey = apiKey?.trim() || undefined;
-    this.model = model.trim() || 'gemini-3.8-flash';
+    this.model = model.trim() || DEFAULT_GEMINI_MODEL;
   }
 
   isConfigured(): boolean {
@@ -106,50 +117,7 @@ export class GeminiVisionProvider implements VisionLanguageProvider {
       .filter(Boolean)
       .join('\n\n');
 
-    try {
-      const interaction = await client.interactions.create({
-        model: this.model,
-        system_instruction: SYSTEM_INSTRUCTION,
-        input: [
-          { type: 'text', text: promptText },
-          {
-            type: 'image',
-            data: input.imageBase64,
-            mime_type: input.mimeType,
-          },
-        ],
-        generation_config: {
-          max_output_tokens: 350,
-        },
-        store: false,
-      });
-
-      const answer = interaction.output_text?.trim();
-      if (answer) {
-        return {
-          answer,
-          model: this.model,
-        };
-      }
-    } catch (interactionErr) {
-      const msg =
-        interactionErr instanceof Error
-          ? interactionErr.message.toLowerCase()
-          : '';
-      // Re-throw auth and quota errors immediately; otherwise fall back to generateContent.
-      if (
-        msg.includes('429') ||
-        msg.includes('quota') ||
-        msg.includes('rate limit') ||
-        msg.includes('401') ||
-        msg.includes('403') ||
-        msg.includes('api key')
-      ) {
-        throw interactionErr;
-      }
-    }
-
-    const fallbackResponse = await client.models.generateContent({
+    const response = await client.models.generateContent({
       model: this.model,
       contents: [
         {
@@ -167,11 +135,16 @@ export class GeminiVisionProvider implements VisionLanguageProvider {
       ],
       config: {
         systemInstruction: SYSTEM_INSTRUCTION,
-        maxOutputTokens: 350,
+        maxOutputTokens: 280,
+        thinkingConfig: {
+          thinkingLevel: getFastThinkingLevel(this.model),
+        },
+        // Keep within Vercel Hobby's 10s serverless timeout window.
+        abortSignal: AbortSignal.timeout(8500),
       },
     });
 
-    const answer = fallbackResponse.text?.trim();
+    const answer = response.text?.trim();
     if (!answer) {
       throw new Error('Gemini returned an empty response.');
     }

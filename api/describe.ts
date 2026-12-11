@@ -123,6 +123,9 @@ function sanitizeHistory(raw: unknown): ConversationTurn[] {
 }
 
 function extractHttpStatus(err: unknown): number {
+  if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+    return 504;
+  }
   if (typeof err === 'object' && err !== null) {
     const maybeStatus =
       (err as { status?: unknown; statusCode?: unknown }).status ??
@@ -134,6 +137,9 @@ function extractHttpStatus(err: unknown): number {
   const msg = err instanceof Error ? err.message.toLowerCase() : '';
   if (msg.includes('429') || msg.includes('quota') || msg.includes('rate limit')) {
     return 429;
+  }
+  if (msg.includes('504') || msg.includes('deadline') || msg.includes('timed out')) {
+    return 504;
   }
   if (msg.includes('api key') || msg.includes('401') || msg.includes('403')) {
     return 502;

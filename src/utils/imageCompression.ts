@@ -1,7 +1,7 @@
 import type { CapturedFrame } from '../types/camera';
 
-const MAX_DIMENSION = 1024;
-const DEFAULT_QUALITY = 0.82;
+const MAX_DIMENSION = 768;
+const DEFAULT_QUALITY = 0.76;
 
 /**
  * Captures the current video frame onto an offscreen canvas, scales it down
