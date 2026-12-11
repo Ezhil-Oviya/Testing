@@ -3,7 +3,7 @@ import type {
   VisionAnalysisInput,
   VisionAnalysisResult,
   VisionLanguageProvider,
-} from './visionProvider';
+} from './visionProvider.js';
 
 const SYSTEM_INSTRUCTION = [
   'You are a visual assistant for a person who is blind or visually impaired.',
@@ -106,24 +106,72 @@ export class GeminiVisionProvider implements VisionLanguageProvider {
       .filter(Boolean)
       .join('\n\n');
 
-    const interaction = await client.interactions.create({
+    try {
+      const interaction = await client.interactions.create({
+        model: this.model,
+        system_instruction: SYSTEM_INSTRUCTION,
+        input: [
+          { type: 'text', text: promptText },
+          {
+            type: 'image',
+            data: input.imageBase64,
+            mime_type: input.mimeType,
+          },
+        ],
+        generation_config: {
+          max_output_tokens: 350,
+        },
+        store: false,
+      });
+
+      const answer = interaction.output_text?.trim();
+      if (answer) {
+        return {
+          answer,
+          model: this.model,
+        };
+      }
+    } catch (interactionErr) {
+      const msg =
+        interactionErr instanceof Error
+          ? interactionErr.message.toLowerCase()
+          : '';
+      // Re-throw auth and quota errors immediately; otherwise fall back to generateContent.
+      if (
+        msg.includes('429') ||
+        msg.includes('quota') ||
+        msg.includes('rate limit') ||
+        msg.includes('401') ||
+        msg.includes('403') ||
+        msg.includes('api key')
+      ) {
+        throw interactionErr;
+      }
+    }
+
+    const fallbackResponse = await client.models.generateContent({
       model: this.model,
-      system_instruction: SYSTEM_INSTRUCTION,
-      input: [
-        { type: 'text', text: promptText },
+      contents: [
         {
-          type: 'image',
-          data: input.imageBase64,
-          mime_type: input.mimeType,
+          role: 'user',
+          parts: [
+            { text: promptText },
+            {
+              inlineData: {
+                mimeType: input.mimeType,
+                data: input.imageBase64,
+              },
+            },
+          ],
         },
       ],
-      generation_config: {
-        max_output_tokens: 350,
+      config: {
+        systemInstruction: SYSTEM_INSTRUCTION,
+        maxOutputTokens: 350,
       },
-      store: false,
     });
 
-    const answer = interaction.output_text?.trim();
+    const answer = fallbackResponse.text?.trim();
     if (!answer) {
       throw new Error('Gemini returned an empty response.');
     }

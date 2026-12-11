@@ -132,11 +132,15 @@ export async function analyzeSceneWithBackend(
 
     const payload = (await response.json()) as Partial<SceneAnalysisResponse> & {
       error?: string;
+      detail?: string;
     };
 
     if (!response.ok) {
-      const errorDetail =
+      const baseError =
         payload.error ?? `Scene analysis failed (HTTP ${response.status}).`;
+      const errorDetail = payload.detail
+        ? `${baseError} (${payload.detail})`
+        : baseError;
       return {
         answer: buildLocalFallbackDescription(detectionSummary, question, mode),
         source: 'local-fallback',

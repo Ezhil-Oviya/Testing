@@ -1,12 +1,12 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { GeminiVisionProvider } from './_providers/geminiProvider';
+import { GeminiVisionProvider } from './_providers/geminiProvider.js';
 import type {
   ConversationTurn,
   DetectedFaceContext,
   DetectedObjectContext,
   VisionAnalysisInput,
   VisionLanguageProvider,
-} from './_providers/visionProvider';
+} from './_providers/visionProvider.js';
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB decoded limit
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/webp', 'image/png']);
@@ -242,16 +242,24 @@ export default async function handler(
     });
   } catch (err) {
     const status = extractHttpStatus(err);
+    const rawMsg = err instanceof Error ? err.message : 'Unknown provider error';
+    const sanitizedDetail = rawMsg
+      .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
+      .slice(0, 220);
+
     const safeErrorMessage =
       status === 429
         ? 'Gemini API rate limit or quota exceeded. Please wait briefly and try again.'
+        : status === 502
+        ? 'Gemini API authentication failed. Please check GEMINI_API_KEY in Vercel environment variables.'
         : 'Unable to complete Gemini scene analysis at this time.';
 
-    // Never log image content.
-    console.error(`[api/describe] Provider error (HTTP ${status}):`, err instanceof Error ? err.message : 'Unknown error');
+    // Never log image content or API keys.
+    console.error(`[api/describe] Provider error (HTTP ${status}):`, sanitizedDetail);
 
     res.status(status).json({
       error: safeErrorMessage,
+      detail: sanitizedDetail,
     });
   }
 }
