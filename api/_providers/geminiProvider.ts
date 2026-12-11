@@ -72,11 +72,18 @@ function buildConversationBlock(input: VisionAnalysisInput): string {
 
 function getFastThinkingLevel(model: string): ThinkingLevel {
   const lower = model.toLowerCase();
-  // gemini-3.8-flash and gemini-4-* do not support minimal thinking and require low+.
   if (lower.includes('3.8') || lower.includes('gemini-4')) {
     return ThinkingLevel.LOW;
   }
   return ThinkingLevel.MINIMAL;
+}
+
+function isRecoverableModelError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  if (msg.includes('401') || msg.includes('403') || msg.includes('api key')) {
+    return false;
+  }
+  return true;
 }
 
 export class GeminiVisionProvider implements VisionLanguageProvider {
@@ -94,6 +101,46 @@ export class GeminiVisionProvider implements VisionLanguageProvider {
 
   isConfigured(): boolean {
     return Boolean(this.apiKey);
+  }
+
+  private async generateWithModel(
+    client: GoogleGenAI,
+    model: string,
+    promptText: string,
+    input: VisionAnalysisInput,
+    timeoutMs: number
+  ): Promise<string> {
+    const response = await client.models.generateContent({
+      model,
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: promptText },
+            {
+              inlineData: {
+                mimeType: input.mimeType,
+                data: input.imageBase64,
+              },
+            },
+          ],
+        },
+      ],
+      config: {
+        systemInstruction: SYSTEM_INSTRUCTION,
+        maxOutputTokens: 280,
+        thinkingConfig: {
+          thinkingLevel: getFastThinkingLevel(model),
+        },
+        abortSignal: AbortSignal.timeout(timeoutMs),
+      },
+    });
+
+    const answer = response.text?.trim();
+    if (!answer) {
+      throw new Error('Gemini returned an empty response.');
+    }
+    return answer;
   }
 
   async analyzeScene(input: VisionAnalysisInput): Promise<VisionAnalysisResult> {
@@ -117,41 +164,38 @@ export class GeminiVisionProvider implements VisionLanguageProvider {
       .filter(Boolean)
       .join('\n\n');
 
-    const response = await client.models.generateContent({
-      model: this.model,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: promptText },
-            {
-              inlineData: {
-                mimeType: input.mimeType,
-                data: input.imageBase64,
-              },
-            },
-          ],
-        },
-      ],
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        maxOutputTokens: 280,
-        thinkingConfig: {
-          thinkingLevel: getFastThinkingLevel(this.model),
-        },
-        // Keep within Vercel Hobby's 10s serverless timeout window.
-        abortSignal: AbortSignal.timeout(8500),
-      },
-    });
+    const isDefaultFastModel = this.model === DEFAULT_GEMINI_MODEL;
+    const primaryTimeout = isDefaultFastModel ? 24000 : 4500;
 
-    const answer = response.text?.trim();
-    if (!answer) {
-      throw new Error('Gemini returned an empty response.');
+    try {
+      const answer = await this.generateWithModel(
+        client,
+        this.model,
+        promptText,
+        input,
+        primaryTimeout
+      );
+      return {
+        answer,
+        model: this.model,
+      };
+    } catch (primaryErr) {
+      // If an overridden model (e.g. gemini-3.8-flash) hits quota or latency limits,
+      // fall back automatically to fast gemini-3.5-flash-lite.
+      if (!isDefaultFastModel && isRecoverableModelError(primaryErr)) {
+        const answer = await this.generateWithModel(
+          client,
+          DEFAULT_GEMINI_MODEL,
+          promptText,
+          input,
+          16000
+        );
+        return {
+          answer,
+          model: DEFAULT_GEMINI_MODEL,
+        };
+      }
+      throw primaryErr;
     }
-
-    return {
-      answer,
-      model: this.model,
-    };
   }
 }

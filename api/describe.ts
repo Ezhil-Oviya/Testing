@@ -138,7 +138,7 @@ function extractHttpStatus(err: unknown): number {
   if (msg.includes('429') || msg.includes('quota') || msg.includes('rate limit')) {
     return 429;
   }
-  if (msg.includes('504') || msg.includes('deadline') || msg.includes('timed out')) {
+  if (msg.includes('504') || msg.includes('deadline') || msg.includes('timed out') || msg.includes('aborted')) {
     return 504;
   }
   if (msg.includes('api key') || msg.includes('401') || msg.includes('403')) {
@@ -258,6 +258,8 @@ export default async function handler(
         ? 'Gemini API rate limit or quota exceeded. Please wait briefly and try again.'
         : status === 502
         ? 'Gemini API authentication failed. Please check GEMINI_API_KEY in Vercel environment variables.'
+        : status === 504
+        ? 'Gemini took too long to respond. Using local detection fallback.'
         : 'Unable to complete Gemini scene analysis at this time.';
 
     // Never log image content or API keys.
