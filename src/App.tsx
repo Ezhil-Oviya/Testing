@@ -3,31 +3,22 @@ import { Download, Wifi, WifiOff } from 'lucide-react';
 import { AudioControls } from './components/AudioControls';
 import { CameraView } from './components/CameraView';
 import { ChatInterface } from './components/ChatInterface';
+import { DiagnosticsPanel } from './components/DiagnosticsPanel';
 import { FaceDetectionPanel } from './components/FaceDetectionPanel';
 import { ObjectDetectionPanel } from './components/ObjectDetectionPanel';
 import { SceneDescription } from './components/SceneDescription';
 import { VoiceControls } from './components/VoiceControls';
 import { useCamera } from './hooks/useCamera';
+import { useContinuousPerception } from './hooks/useContinuousPerception';
 import { useSpeechRecognition } from './hooks/useSpeechRecognition';
 import { useTextToSpeech } from './hooks/useTextToSpeech';
 import { buildScopedConversationHistory } from './services/conversationService';
-import {
-  detectFacesInImage,
-  isFaceDetectionModelLoaded,
-  loadFaceDetectionModel,
-} from './services/faceDetectionService';
-import {
-  detectObjectsInImage,
-  isObjectDetectionModelLoaded,
-  loadObjectDetectionModel,
-} from './services/objectDetectionService';
-import {
-  analyzeSceneWithBackend,
-  buildLocalFallbackDescription,
-} from './services/sceneAnalysisService';
+import { detectFacesInImage } from './services/faceDetectionService';
+import { detectObjectsInImage } from './services/objectDetectionService';
+import { analyzeSceneWithBackend } from './services/sceneAnalysisService';
 import type { CapturedFrame } from './types/camera';
 import type { ChatMessage } from './types/conversation';
-import type { DetectionSummary, ModelLoadState } from './types/detection';
+import type { DetectionSummary } from './types/detection';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -42,7 +33,8 @@ const EMPTY_DETECTIONS: DetectionSummary = {
   analysedAt: 0,
 };
 
-const ALERT_OBJECT_LABELS = new Set([
+const SPOKEN_ALERT_COOLDOWN_MS = 10000;
+const BASELINE_ALERT_LABELS = new Set([
   'person',
   'bicycle',
   'car',
@@ -54,32 +46,48 @@ const ALERT_OBJECT_LABELS = new Set([
   'dining table',
   'bench',
   'dog',
-  'cat',
   'suitcase',
   'backpack',
   'potted plant',
-  'bed',
-  'toilet',
-  'refrigerator',
-  'oven',
 ]);
 
-function buildSceneSignature(summary: DetectionSummary): string {
-  const objKeys = summary.objects
-    .filter((o) => !o.lowConfidence)
-    .slice(0, 6)
-    .map((o) => `${o.label}:${o.position}`)
-    .sort();
-  return `${objKeys.join(',')}|faces:${summary.faces.length}`;
-}
+function scaleSummaryToFrame(
+  summary: DetectionSummary,
+  targetWidth: number,
+  targetHeight: number
+): DetectionSummary {
+  const srcW = summary.frameWidth || targetWidth;
+  const srcH = summary.frameHeight || targetHeight;
+  if (!srcW || !srcH || (srcW === targetWidth && srcH === targetHeight)) {
+    return summary;
+  }
 
-function hasAlertWorthyDetections(summary: DetectionSummary): boolean {
-  if (summary.faces.length > 0) return true;
-  return summary.objects.some(
-    (o) =>
-      (!o.lowConfidence && ALERT_OBJECT_LABELS.has(o.label.toLowerCase())) ||
-      o.score >= 0.6
-  );
+  const sx = targetWidth / srcW;
+  const sy = targetHeight / srcH;
+
+  return {
+    ...summary,
+    frameWidth: targetWidth,
+    frameHeight: targetHeight,
+    objects: summary.objects.map((o) => ({
+      ...o,
+      bbox: {
+        x: o.bbox.x * sx,
+        y: o.bbox.y * sy,
+        width: o.bbox.width * sx,
+        height: o.bbox.height * sy,
+      },
+    })),
+    faces: summary.faces.map((f) => ({
+      ...f,
+      bbox: {
+        x: f.bbox.x * sx,
+        y: f.bbox.y * sy,
+        width: f.bbox.width * sx,
+        height: f.bbox.height * sy,
+      },
+    })),
+  };
 }
 
 async function loadImageElement(dataUrl: string): Promise<HTMLImageElement> {
@@ -97,12 +105,11 @@ export function App() {
     useState<BeforeInstallPromptEvent | null>(null);
 
   const [liveAnnouncement, setLiveAnnouncement] = useState<string>('');
-  const [objectModelState, setObjectModelState] = useState<ModelLoadState>('idle');
-  const [objectModelError, setObjectModelError] = useState<string | null>(null);
-  const [faceModelState, setFaceModelState] = useState<ModelLoadState>('idle');
-  const [faceModelError, setFaceModelError] = useState<string | null>(null);
+  const [showDiagnostics, setShowDiagnostics] = useState<boolean>(true);
+  const [spokenAlertsEnabled, setSpokenAlertsEnabled] = useState<boolean>(false);
 
-  const [detectionSummary, setDetectionSummary] =
+  // Snapshot-scoped summary used when inspecting a captured frame or asking follow-ups.
+  const [capturedSummary, setCapturedSummary] =
     useState<DetectionSummary>(EMPTY_DETECTIONS);
   const [analysedFrameId, setAnalysedFrameId] = useState<string | null>(null);
 
@@ -119,13 +126,9 @@ export function App() {
   const [processingStep, setProcessingStep] = useState('');
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [continuousEnabled, setContinuousEnabled] = useState(false);
-  const [continuousIntervalSec, setContinuousIntervalSec] = useState(6);
-  const [continuousCloudEnabled, setContinuousCloudEnabled] = useState(false);
 
-  const lastAlertSignatureRef = useRef<string>('');
-  const lastCloudAlertAtRef = useRef<number>(0);
-  const isScanTickRunningRef = useRef<boolean>(false);
+  const lastSpokenAlertByKeyRef = useRef<Map<string, number>>(new Map());
+  const latestLiveSummaryRef = useRef<DetectionSummary>(EMPTY_DETECTIONS);
 
   const tts = useTextToSpeech();
 
@@ -141,6 +144,64 @@ export function App() {
 
   const camera = useCamera({
     onStatusAnnouncement: (text) => announce(text, true),
+  });
+
+  // Pipeline A: Continuous real-time local perception (rVFC + Worker COCO-SSD + MediaPipe VIDEO).
+  const handleContinuousDetectionUpdate = useCallback(
+    (summary: DetectionSummary) => {
+      latestLiveSummaryRef.current = summary;
+
+      // Baseline spoken notifications (only when explicitly enabled, never interrupting speech).
+      if (
+        !spokenAlertsEnabled ||
+        !tts.settings.autoSpeak ||
+        tts.isSpeaking ||
+        isProcessing
+      ) {
+        return;
+      }
+
+      const now = Date.now();
+      const candidateObj = summary.objects.find(
+        (obj) =>
+          !obj.lowConfidence &&
+          BASELINE_ALERT_LABELS.has(obj.label.toLowerCase())
+      );
+
+      let alertPhrase: string | null = null;
+      let alertKey: string | null = null;
+
+      if (candidateObj) {
+        alertKey = `${candidateObj.label}:${candidateObj.position}`;
+        const pos =
+          candidateObj.position === 'on the right'
+            ? 'towards the right'
+            : candidateObj.position;
+        alertPhrase = `${candidateObj.label} ${pos}`;
+      } else if (summary.faces.length > 0) {
+        const firstFace = summary.faces[0];
+        alertKey = `face:${firstFace.position}:${summary.faces.length}`;
+        alertPhrase =
+          summary.faces.length === 1
+            ? `One person ${firstFace.position}`
+            : `${summary.faces.length} people ahead`;
+      }
+
+      if (alertKey && alertPhrase) {
+        const lastAt = lastSpokenAlertByKeyRef.current.get(alertKey) ?? 0;
+        if (now - lastAt >= SPOKEN_ALERT_COOLDOWN_MS) {
+          lastSpokenAlertByKeyRef.current.set(alertKey, now);
+          tts.speak(alertPhrase, { trackAsResponse: false });
+        }
+      }
+    },
+    [isProcessing, spokenAlertsEnabled, tts]
+  );
+
+  const perception = useContinuousPerception({
+    videoRef: camera.videoRef,
+    cameraStatus: camera.status,
+    onDetectionUpdate: handleContinuousDetectionUpdate,
   });
 
   // Track online/offline status and PWA install prompt.
@@ -163,110 +224,57 @@ export function App() {
     };
   }, []);
 
-  const warmUpLocalModels = useCallback(async () => {
-    if (!isObjectDetectionModelLoaded()) {
-      setObjectModelState('loading');
-      setObjectModelError(null);
-      loadObjectDetectionModel()
-        .then(() => setObjectModelState('ready'))
-        .catch((err) => {
-          setObjectModelState('error');
-          setObjectModelError(
-            err instanceof Error
-              ? err.message
-              : 'Failed to load COCO-SSD object detection model.'
-          );
-        });
-    } else {
-      setObjectModelState('ready');
+  // Stop spoken alerts automatically if camera turns off.
+  useEffect(() => {
+    if (camera.status !== 'active' && spokenAlertsEnabled) {
+      setSpokenAlertsEnabled(false);
     }
-
-    if (!isFaceDetectionModelLoaded()) {
-      setFaceModelState('loading');
-      setFaceModelError(null);
-      loadFaceDetectionModel()
-        .then(() => setFaceModelState('ready'))
-        .catch((err) => {
-          setFaceModelState('error');
-          setFaceModelError(
-            err instanceof Error
-              ? err.message
-              : 'Failed to load MediaPipe face detector.'
-          );
-        });
-    } else {
-      setFaceModelState('ready');
-    }
-  }, []);
+  }, [camera.status, spokenAlertsEnabled]);
 
   const handleStartCamera = useCallback(async () => {
-    const started = await camera.startCamera();
-    if (started) {
-      void warmUpLocalModels();
-    }
-  }, [camera, warmUpLocalModels]);
+    await camera.startCamera();
+  }, [camera]);
 
-  const runLocalDetections = useCallback(
+  /**
+   * Snapshot detection fallback used only when a user asks about a stored
+   * captured frame while the camera is stopped or before Pipeline A has produced a result.
+   */
+  const runStaticSnapshotDetection = useCallback(
     async (frame: CapturedFrame): Promise<DetectionSummary> => {
       const img = await loadImageElement(frame.dataUrl);
-
-      if (!isObjectDetectionModelLoaded()) setObjectModelState('loading');
-      if (!isFaceDetectionModelLoaded()) setFaceModelState('loading');
-
       const [objResult, faceResult] = await Promise.allSettled([
         detectObjectsInImage(img, frame.width),
         detectFacesInImage(img, frame.width),
       ]);
 
-      let objects = EMPTY_DETECTIONS.objects;
-      let objectSummaryText = 'Object detection unavailable for this frame.';
+      const objects =
+        objResult.status === 'fulfilled' ? objResult.value.objects : [];
+      const objectSummaryText =
+        objResult.status === 'fulfilled'
+          ? objResult.value.summaryText
+          : 'Object detection unavailable for this frame.';
 
-      if (objResult.status === 'fulfilled') {
-        objects = objResult.value.objects;
-        objectSummaryText = objResult.value.summaryText;
-        setObjectModelState('ready');
-        setObjectModelError(null);
-      } else {
-        setObjectModelState('error');
-        setObjectModelError(
-          objResult.reason instanceof Error
-            ? objResult.reason.message
-            : 'Object detection failed.'
-        );
-      }
+      const faces =
+        faceResult.status === 'fulfilled' ? faceResult.value.faces : [];
+      const faceSummaryText =
+        faceResult.status === 'fulfilled'
+          ? faceResult.value.summaryText
+          : 'Face detection unavailable for this frame.';
 
-      let faces = EMPTY_DETECTIONS.faces;
-      let faceSummaryText = 'Face detection unavailable for this frame.';
-
-      if (faceResult.status === 'fulfilled') {
-        faces = faceResult.value.faces;
-        faceSummaryText = faceResult.value.summaryText;
-        setFaceModelState('ready');
-        setFaceModelError(null);
-      } else {
-        setFaceModelState('error');
-        setFaceModelError(
-          faceResult.reason instanceof Error
-            ? faceResult.reason.message
-            : 'Face detection failed.'
-        );
-      }
-
-      const summary: DetectionSummary = {
+      return {
         objects,
         faces,
         objectSummaryText,
         faceSummaryText,
         analysedAt: Date.now(),
+        frameWidth: frame.width,
+        frameHeight: frame.height,
       };
-
-      setDetectionSummary(summary);
-      setAnalysedFrameId(frame.id);
-      return summary;
     },
     []
   );
 
+  // Pipeline B: On-demand cloud scene understanding (completely decoupled from Pipeline A).
   const handleDescribeSurroundings = useCallback(async () => {
     if (isProcessing) return;
 
@@ -279,7 +287,7 @@ export function App() {
       let isNewFrame = false;
 
       if (camera.status === 'active') {
-        setProcessingStep('Capturing camera frame…');
+        setProcessingStep('Grabbing latest camera frame…');
         frame = camera.captureFrame();
         isNewFrame = true;
       } else if (camera.capturedFrame) {
@@ -295,19 +303,32 @@ export function App() {
       }
 
       if (isNewFrame) {
-        // Associate a fresh conversation with each newly captured image.
         setMessages([]);
       }
 
-      setProcessingStep('Running on-device object & face detection…');
-      const summary =
-        !isNewFrame && analysedFrameId === frame.id
-          ? detectionSummary
-          : await runLocalDetections(frame);
+      // Reuse latest live Pipeline A results immediately without stalling local perception.
+      const liveSnapshot = latestLiveSummaryRef.current;
+      const hasFreshLiveDetections =
+        camera.status === 'active' &&
+        liveSnapshot.analysedAt > 0 &&
+        Date.now() - liveSnapshot.analysedAt < 2500;
+
+      let summary: DetectionSummary;
+      if (hasFreshLiveDetections) {
+        summary = scaleSummaryToFrame(liveSnapshot, frame.width, frame.height);
+      } else if (!isNewFrame && analysedFrameId === frame.id) {
+        summary = capturedSummary;
+      } else {
+        setProcessingStep('Running local detection on frame…');
+        summary = await runStaticSnapshotDetection(frame);
+      }
+
+      setCapturedSummary(summary);
+      setAnalysedFrameId(frame.id);
 
       setProcessingStep(
         isOnline
-          ? 'Generating scene description…'
+          ? 'Asking Gemini to describe surroundings…'
           : 'Offline — preparing local detection summary…'
       );
 
@@ -353,10 +374,10 @@ export function App() {
     analysedFrameId,
     announce,
     camera,
-    detectionSummary,
+    capturedSummary,
     isOnline,
     isProcessing,
-    runLocalDetections,
+    runStaticSnapshotDetection,
     tts,
   ]);
 
@@ -371,18 +392,15 @@ export function App() {
 
       try {
         let frame = camera.capturedFrame;
-        let summary = detectionSummary;
+        let summary = capturedSummary;
         let startedNewScene = false;
 
-        // If no image has been captured yet, capture one now if the camera is active.
-        if (!frame) {
-          if (camera.status === 'active') {
-            setProcessingStep('Capturing camera frame…');
-            frame = camera.captureFrame();
-            if (frame) {
-              startedNewScene = true;
-              setMessages([]);
-            }
+        if (!frame && camera.status === 'active') {
+          setProcessingStep('Grabbing latest camera frame…');
+          frame = camera.captureFrame();
+          if (frame) {
+            startedNewScene = true;
+            setMessages([]);
           }
         }
 
@@ -395,8 +413,20 @@ export function App() {
         }
 
         if (analysedFrameId !== frame.id) {
-          setProcessingStep('Running on-device object & face detection…');
-          summary = await runLocalDetections(frame);
+          const liveSnapshot = latestLiveSummaryRef.current;
+          const hasFreshLive =
+            camera.status === 'active' &&
+            liveSnapshot.analysedAt > 0 &&
+            Date.now() - liveSnapshot.analysedAt < 2500;
+
+          if (hasFreshLive) {
+            summary = scaleSummaryToFrame(liveSnapshot, frame.width, frame.height);
+          } else {
+            setProcessingStep('Running local detection on frame…');
+            summary = await runStaticSnapshotDetection(frame);
+          }
+          setCapturedSummary(summary);
+          setAnalysedFrameId(frame.id);
         }
 
         const activeHistory = startedNewScene
@@ -460,16 +490,15 @@ export function App() {
       analysedFrameId,
       announce,
       camera,
-      detectionSummary,
+      capturedSummary,
       isOnline,
       isProcessing,
       messages,
-      runLocalDetections,
+      runStaticSnapshotDetection,
       tts,
     ]
   );
 
-  // Keep a ref to latest submit handler so speech recognition callback never goes stale.
   const submitRef = useRef(handleSubmitQuestion);
   submitRef.current = handleSubmitQuestion;
 
@@ -484,7 +513,7 @@ export function App() {
 
   const handleClearFrame = useCallback(() => {
     camera.clearCapturedFrame();
-    setDetectionSummary(EMPTY_DETECTIONS);
+    setCapturedSummary(EMPTY_DETECTIONS);
     setAnalysedFrameId(null);
     setSceneDescription(null);
     setSceneSource(null);
@@ -492,113 +521,8 @@ export function App() {
     setAnalysisWarning(null);
     setAnalysisError(null);
     setMessages([]);
-    lastAlertSignatureRef.current = '';
-    announce('Cleared captured image and scene conversation.', true);
+    announce('Cleared captured snapshot and scene conversation.', true);
   }, [announce, camera]);
-
-  // Stop continuous alerts automatically if camera turns off.
-  useEffect(() => {
-    if (camera.status !== 'active' && continuousEnabled) {
-      setContinuousEnabled(false);
-    }
-  }, [camera.status, continuousEnabled]);
-
-  // Opt-in sequential continuous monitoring loop (never overlaps frames).
-  useEffect(() => {
-    if (!continuousEnabled || camera.status !== 'active') {
-      return;
-    }
-
-    let cancelled = false;
-    let timerId: number | null = null;
-
-    const runTick = async () => {
-      if (cancelled) return;
-
-      if (!isProcessing && !isScanTickRunningRef.current) {
-        isScanTickRunningRef.current = true;
-        try {
-          const frame = camera.captureFrame();
-          if (frame && !cancelled) {
-            const summary = await runLocalDetections(frame);
-            if (!cancelled && hasAlertWorthyDetections(summary)) {
-              const signature = buildSceneSignature(summary);
-              if (signature !== lastAlertSignatureRef.current) {
-                lastAlertSignatureRef.current = signature;
-                const now = Date.now();
-                const canUseCloud =
-                  continuousCloudEnabled &&
-                  isOnline &&
-                  now - lastCloudAlertAtRef.current >= 10000;
-
-                if (canUseCloud) {
-                  lastCloudAlertAtRef.current = now;
-                  const response = await analyzeSceneWithBackend({
-                    frame,
-                    detectionSummary: summary,
-                    mode: 'alert',
-                  });
-                  if (!cancelled) {
-                    setSceneDescription(response.answer);
-                    setSceneSource(response.source);
-                    setSceneModelName(response.model);
-                    setAnalysisWarning(response.warning ?? null);
-                    if (tts.settings.autoSpeak) {
-                      tts.speak(response.answer);
-                    }
-                  }
-                } else {
-                  const localAlert = buildLocalFallbackDescription(
-                    summary,
-                    undefined,
-                    'alert'
-                  );
-                  if (localAlert && !cancelled) {
-                    setSceneDescription(localAlert);
-                    setSceneSource('local-fallback');
-                    setSceneModelName(undefined);
-                    setAnalysisWarning(null);
-                    if (tts.settings.autoSpeak) {
-                      tts.speak(localAlert);
-                    }
-                  }
-                }
-              }
-            }
-          }
-        } catch {
-          // Keep continuous scan loop resilient on transient frame capture errors.
-        } finally {
-          isScanTickRunningRef.current = false;
-        }
-      }
-
-      if (!cancelled) {
-        timerId = window.setTimeout(
-          () => void runTick(),
-          continuousIntervalSec * 1000
-        );
-      }
-    };
-
-    timerId = window.setTimeout(() => void runTick(), 1500);
-
-    return () => {
-      cancelled = true;
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-      }
-    };
-  }, [
-    camera,
-    continuousCloudEnabled,
-    continuousEnabled,
-    continuousIntervalSec,
-    isOnline,
-    isProcessing,
-    runLocalDetections,
-    tts,
-  ]);
 
   const handleInstallClick = async () => {
     if (!installPrompt) return;
@@ -610,6 +534,26 @@ export function App() {
   };
 
   const canDescribe = camera.status === 'active' || Boolean(camera.capturedFrame);
+  const isLiveMode = camera.status === 'active';
+
+  const displayObjects = isLiveMode
+    ? perception.liveObjects
+    : capturedSummary.objects;
+  const displayObjectSummary = isLiveMode
+    ? perception.objectSummaryText
+    : capturedSummary.objectSummaryText;
+  const displayFaces = isLiveMode
+    ? perception.liveFaces
+    : capturedSummary.faces;
+  const displayFaceSummary = isLiveMode
+    ? perception.faceSummaryText
+    : capturedSummary.faceSummaryText;
+  const hasDetectionResults =
+    isLiveMode
+      ? perception.diagnostics.objectModelState === 'ready' ||
+        perception.liveObjects.length > 0 ||
+        perception.liveFaces.length > 0
+      : analysedFrameId !== null;
 
   return (
     <div className="min-h-screen bg-[#0B1220] text-slate-50">
@@ -617,7 +561,6 @@ export function App() {
         Skip to main content
       </a>
 
-      {/* Centralized Polite Live Region */}
       <div className="visually-hidden" aria-live="polite" aria-atomic="true">
         {liveAnnouncement}
       </div>
@@ -629,7 +572,7 @@ export function App() {
               SightMate
             </h1>
             <p className="text-sm font-medium text-slate-300">
-              Visual Assistance Prototype (Camera → Detection → AI → Speech)
+              Continuous Real-Time Visual Assistance PWA
             </p>
           </div>
 
@@ -649,9 +592,7 @@ export function App() {
                 <WifiOff className="h-4 w-4 shrink-0" aria-hidden="true" />
               )}
               <span>
-                {isOnline
-                  ? 'Online'
-                  : 'Offline (Local detection only)'}
+                {isOnline ? 'Online' : 'Offline (Local detection only)'}
               </span>
             </div>
 
@@ -671,7 +612,8 @@ export function App() {
         {!isOnline && (
           <p className="mx-auto mt-2 max-w-5xl rounded-xl border border-amber-400/70 bg-amber-950/70 px-3.5 py-2 text-sm text-amber-100">
             Detailed Gemini scene understanding requires internet connectivity. Local
-            object and face detection continue offline once models are loaded.
+            continuous object and face detection continue offline once models are
+            loaded.
           </p>
         )}
       </header>
@@ -681,7 +623,7 @@ export function App() {
         tabIndex={-1}
         className="mx-auto max-w-5xl space-y-5 px-4 py-5 pb-12"
       >
-        {/* Top Priority Assistive Actions: Camera + Describe Surroundings */}
+        {/* Pipeline A (Live Camera + Worker Detection) & Pipeline B (On-Demand AI + Voice) */}
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
           <CameraView
             videoRef={camera.videoRef}
@@ -689,37 +631,33 @@ export function App() {
             facingMode={camera.facingMode}
             error={camera.error}
             capturedFrame={camera.capturedFrame}
-            detectedObjects={detectionSummary.objects}
-            detectedFaces={detectionSummary.faces}
+            liveObjects={perception.liveObjects}
+            liveFaces={perception.liveFaces}
+            liveDimensions={perception.frameDimensions}
+            capturedObjects={capturedSummary.objects}
+            capturedFaces={capturedSummary.faces}
             isAnalysing={isProcessing}
-            continuousEnabled={continuousEnabled}
-            continuousIntervalSec={continuousIntervalSec}
-            continuousCloudEnabled={continuousCloudEnabled}
+            spokenAlertsEnabled={spokenAlertsEnabled}
+            objectFps={perception.diagnostics.objectFps}
             onStartCamera={handleStartCamera}
             onStopCamera={() => {
-              setContinuousEnabled(false);
+              setSpokenAlertsEnabled(false);
               camera.stopCamera();
             }}
             onSwitchCamera={() => void camera.switchCamera()}
             onCaptureAndAnalyse={() => void handleDescribeSurroundings()}
             onClearFrame={handleClearFrame}
-            onToggleContinuous={() => {
-              setContinuousEnabled((prev) => {
+            onToggleSpokenAlerts={() => {
+              setSpokenAlertsEnabled((prev) => {
                 const next = !prev;
-                lastAlertSignatureRef.current = '';
+                lastSpokenAlertByKeyRef.current.clear();
                 announce(
-                  next
-                    ? `Continuous alert mode started, scanning every ${continuousIntervalSec} seconds.`
-                    : 'Continuous alert mode stopped.',
+                  next ? 'Spoken alerts enabled.' : 'Spoken alerts muted.',
                   true
                 );
                 return next;
               });
             }}
-            onChangeContinuousInterval={(sec) => setContinuousIntervalSec(sec)}
-            onToggleContinuousCloud={(enabled) =>
-              setContinuousCloudEnabled(enabled)
-            }
           />
 
           <div className="space-y-5">
@@ -756,6 +694,14 @@ export function App() {
           </div>
         </div>
 
+        {/* Performance Diagnostics Panel */}
+        <DiagnosticsPanel
+          enabled={showDiagnostics}
+          onToggle={() => setShowDiagnostics((prev) => !prev)}
+          diagnostics={perception.diagnostics}
+          isPausedBecauseHidden={perception.isPausedBecauseHidden}
+        />
+
         {/* Audio Output & Conversation */}
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
           <AudioControls
@@ -786,31 +732,43 @@ export function App() {
           />
         </div>
 
-        {/* Local On-Device Computer Vision Panels */}
+        {/* Continuous Local On-Device Computer Vision Panels */}
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
           <ObjectDetectionPanel
-            modelState={objectModelState}
-            modelError={objectModelError}
-            objects={detectionSummary.objects}
-            summaryText={detectionSummary.objectSummaryText}
-            hasAnalysedFrame={analysedFrameId !== null}
+            modelState={
+              isLiveMode
+                ? perception.diagnostics.objectModelState
+                : analysedFrameId
+                ? 'ready'
+                : 'idle'
+            }
+            modelError={perception.objectModelError}
+            objects={displayObjects}
+            summaryText={displayObjectSummary}
+            hasAnalysedFrame={hasDetectionResults}
           />
 
           <FaceDetectionPanel
-            modelState={faceModelState}
-            modelError={faceModelError}
-            faces={detectionSummary.faces}
-            summaryText={detectionSummary.faceSummaryText}
-            hasAnalysedFrame={analysedFrameId !== null}
+            modelState={
+              isLiveMode
+                ? perception.diagnostics.faceModelState
+                : analysedFrameId
+                ? 'ready'
+                : 'idle'
+            }
+            modelError={perception.faceModelError}
+            faces={displayFaces}
+            summaryText={displayFaceSummary}
+            hasAnalysedFrame={hasDetectionResults}
           />
         </div>
       </main>
 
       <footer className="border-t border-slate-800 bg-slate-950 px-4 py-5 text-center text-sm text-slate-400">
         <p className="mx-auto max-w-3xl">
-          SightMate Base Prototype — Privacy-first on-device detection with optional
-          Gemini scene understanding. Captured frames remain in browser memory only
-          and are never stored persistently.
+          SightMate Continuous Perception Prototype — Local Web Worker inference runs
+          independently of on-demand Gemini scene understanding. Camera frames stay
+          in memory only and are never persisted.
         </p>
       </footer>
     </div>

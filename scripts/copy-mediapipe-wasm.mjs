@@ -6,25 +6,35 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 
-const sourceDir = path.join(
-  rootDir,
-  'node_modules',
-  '@mediapipe',
-  'tasks-vision',
-  'wasm'
-);
-const targetDir = path.join(rootDir, 'public', 'mediapipe', 'wasm');
-
-if (fs.existsSync(sourceDir)) {
+function copyAssets(sourceDir, targetDir, filterFn = () => true) {
+  if (!fs.existsSync(sourceDir)) {
+    return 0;
+  }
   fs.mkdirSync(targetDir, { recursive: true });
+  let count = 0;
   for (const entry of fs.readdirSync(sourceDir)) {
+    if (!filterFn(entry)) continue;
     const src = path.join(sourceDir, entry);
     const dest = path.join(targetDir, entry);
     if (fs.statSync(src).isFile()) {
       fs.copyFileSync(src, dest);
+      count += 1;
     }
   }
-  console.log('[sightmate] Copied MediaPipe WASM files to public/mediapipe/wasm');
-} else {
-  console.warn('[sightmate] MediaPipe WASM source directory not found; skipping copy.');
+  return count;
 }
+
+const mpCount = copyAssets(
+  path.join(rootDir, 'node_modules', '@mediapipe', 'tasks-vision', 'wasm'),
+  path.join(rootDir, 'public', 'mediapipe', 'wasm')
+);
+
+const tfWasmCount = copyAssets(
+  path.join(rootDir, 'node_modules', '@tensorflow', 'tfjs-backend-wasm', 'dist'),
+  path.join(rootDir, 'public', 'tfjs-wasm'),
+  (name) => name.endsWith('.wasm')
+);
+
+console.log(
+  `[sightmate] Copied ${mpCount} MediaPipe WASM files and ${tfWasmCount} TF.js WASM files`
+);

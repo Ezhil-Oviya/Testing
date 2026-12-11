@@ -86,13 +86,21 @@ export default defineConfig(({ mode }) => {
   );
 
   return {
+    worker: {
+      format: 'es',
+    },
     build: {
-      chunkSizeWarningLimit: 2500,
+      chunkSizeWarningLimit: 3200,
       rollupOptions: {
         output: {
           manualChunks: {
             'react-vendor': ['react', 'react-dom', 'lucide-react'],
-            'tfjs-vendor': ['@tensorflow/tfjs', '@tensorflow-models/coco-ssd'],
+            'tfjs-vendor': [
+              '@tensorflow/tfjs',
+              '@tensorflow/tfjs-backend-webgpu',
+              '@tensorflow/tfjs-backend-wasm',
+              '@tensorflow-models/coco-ssd',
+            ],
             'mediapipe-vendor': ['@mediapipe/tasks-vision'],
           },
         },
@@ -112,7 +120,7 @@ export default defineConfig(({ mode }) => {
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,webmanifest}'],
-          globIgnores: ['**/mediapipe/wasm/**'],
+          globIgnores: ['**/mediapipe/wasm/**', '**/tfjs-wasm/**'],
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
@@ -120,6 +128,20 @@ export default defineConfig(({ mode }) => {
               // Never cache private camera images or AI API responses
               urlPattern: /\/api\/.*/i,
               handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /\/tfjs-wasm\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'sightmate-tfjs-wasm-v1',
+                expiration: {
+                  maxEntries: 10,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
             },
             ...(hasLocalWasm
               ? [

@@ -11,8 +11,9 @@ dist/
 .env.local
 .env.*.local
 
-# Generated MediaPipe WASM assets (copied from node_modules via postinstall/prebuild)
+# Generated WASM runtime assets (copied from node_modules via postinstall/prebuild)
 public/mediapipe/wasm/
+public/tfjs-wasm/
 
 # Logs and caches
 *.log
