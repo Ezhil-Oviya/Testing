@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="SightMate logo">
+  <rect width="512" height="512" rx="96" fill="#0B1220"/>
+  <path d="M56 256C106 160 176 112 256 112C336 112 406 160 456 256C406 352 336 400 256 400C176 400 106 352 56 256Z" fill="none" stroke="#FACC15" stroke-width="28" stroke-linejoin="round"/>
+  <circle cx="256" cy="256" r="78" fill="#38BDF8"/>
+  <circle cx="256" cy="256" r="34" fill="#FFFFFF"/>
+</svg>

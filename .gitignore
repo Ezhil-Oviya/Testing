@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+.vercel/
+*.tsbuildinfo
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Generated MediaPipe WASM assets (copied from node_modules via postinstall/prebuild)
+public/mediapipe/wasm/
+
+# Logs and caches
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

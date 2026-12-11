@@ -1,1 +1,2 @@
-"# Testing" 
+npm install
+npm run dev
