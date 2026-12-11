@@ -14,6 +14,7 @@ dist/
 # Generated WASM runtime assets (copied from node_modules via postinstall/prebuild)
 public/mediapipe/wasm/
 public/tfjs-wasm/
+public/ort-wasm/
 
 # Logs and caches
 *.log

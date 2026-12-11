@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CameraStatus } from '../types/camera';
 import type {
+  AppMode,
   DetectedFace,
   DetectedObject,
   DetectionSummary,
@@ -9,10 +10,20 @@ import type {
   PerceptionDiagnostics,
   WorkerStatus,
 } from '../types/detection';
+import type {
+  DecryptedPersonProfile,
+  FaceRecognitionMatch,
+} from '../types/faceRecognition';
 import {
   detectFacesForVideoFrame,
   loadVideoFaceDetectionModel,
 } from '../services/faceDetectionService';
+import { assessAndAlignFace } from '../services/faceQualityService';
+import {
+  DEFAULT_RECOGNITION_THRESHOLD,
+  FaceRecognitionWorkerClient,
+  matchFaceEmbedding,
+} from '../services/faceRecognitionService';
 import { ObjectDetectionWorkerClient } from '../services/objectDetectionService';
 
 const INITIAL_MAX_WIDTH = 640;
@@ -22,21 +33,27 @@ const INITIAL_OBJECT_INTERVAL_MS = 130; // ~7.7 FPS initial target
 const MAX_OBJECT_INTERVAL_MS = 250; // ~4 FPS floor on slow mobile devices
 const MIN_FACE_INTERVAL_MS = 250; // ~4 FPS ceiling (target 2-5 FPS)
 const MAX_FACE_INTERVAL_MS = 500; // ~2 FPS floor
+const NORMAL_RECOGNITION_INTERVAL_MS = 550; // ~1.8 FPS in Normal Mode
+const WALK_RECOGNITION_INTERVAL_MS = 950; // Lower frequency in Walk Mode to prioritise obstacle tracking
 const DIAGNOSTICS_PUBLISH_MS = 250;
 
 const INITIAL_DIAGNOSTICS: PerceptionDiagnostics = {
   cameraFps: 0,
   objectFps: 0,
   faceFps: 0,
+  faceRecognitionFps: 0,
   avgObjectLatencyMs: 0,
   avgFaceLatencyMs: 0,
+  avgRecognitionLatencyMs: 0,
   frameProcessingLatencyMs: 0,
   droppedFrames: 0,
   objectBackend: 'unknown',
   faceBackend: 'unknown',
+  recognitionBackend: 'unknown',
   objectWorkerStatus: 'idle',
   objectModelState: 'idle',
   faceModelState: 'idle',
+  recognitionModelState: 'idle',
   activeResolution: { width: 640, height: 360 },
   targetObjectIntervalMs: INITIAL_OBJECT_INTERVAL_MS,
   captureMethod: 'idle',
@@ -77,13 +94,25 @@ function measureWindowFps(timestamps: number[], now: number): number {
 export interface UseContinuousPerceptionOptions {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   cameraStatus: CameraStatus;
+  activeMode: AppMode;
+  registeredProfiles: DecryptedPersonProfile[];
+  recognitionEnabled: boolean;
+  recognitionThreshold?: number;
+  pauseBackgroundRecognition?: boolean;
   onDetectionUpdate?: (summary: DetectionSummary) => void;
+  onRecognitionMatch?: (match: FaceRecognitionMatch) => void;
 }
 
 export function useContinuousPerception({
   videoRef,
   cameraStatus,
+  activeMode,
+  registeredProfiles,
+  recognitionEnabled,
+  recognitionThreshold = DEFAULT_RECOGNITION_THRESHOLD,
+  pauseBackgroundRecognition = false,
   onDetectionUpdate,
+  onRecognitionMatch,
 }: UseContinuousPerceptionOptions) {
   const [liveObjects, setLiveObjects] = useState<DetectedObject[]>([]);
   const [liveFaces, setLiveFaces] = useState<DetectedFace[]>([]);
@@ -95,6 +124,9 @@ export function useContinuousPerception({
   }>({ width: 640, height: 360 });
   const [objectModelError, setObjectModelError] = useState<string | null>(null);
   const [faceModelError, setFaceModelError] = useState<string | null>(null);
+  const [recognitionError, setRecognitionError] = useState<string | null>(null);
+  const [lastRecognitionMatch, setLastRecognitionMatch] =
+    useState<FaceRecognitionMatch | null>(null);
   const [diagnostics, setDiagnostics] =
     useState<PerceptionDiagnostics>(INITIAL_DIAGNOSTICS);
   const [isVisible, setIsVisible] = useState<boolean>(
@@ -105,6 +137,19 @@ export function useContinuousPerception({
 
   const onDetectionUpdateRef = useRef(onDetectionUpdate);
   onDetectionUpdateRef.current = onDetectionUpdate;
+  const onRecognitionMatchRef = useRef(onRecognitionMatch);
+  onRecognitionMatchRef.current = onRecognitionMatch;
+
+  const activeModeRef = useRef(activeMode);
+  activeModeRef.current = activeMode;
+  const profilesRef = useRef(registeredProfiles);
+  profilesRef.current = registeredProfiles;
+  const recognitionEnabledRef = useRef(recognitionEnabled);
+  recognitionEnabledRef.current = recognitionEnabled;
+  const thresholdRef = useRef(recognitionThreshold);
+  thresholdRef.current = recognitionThreshold;
+  const pauseRecogRef = useRef(pauseBackgroundRecognition);
+  pauseRecogRef.current = pauseBackgroundRecognition;
 
   const latestObjectsRef = useRef<DetectedObject[]>([]);
   const latestFacesRef = useRef<DetectedFace[]>([]);
@@ -115,21 +160,24 @@ export function useContinuousPerception({
     height: 360,
   });
 
-  // Mutable performance counters updated outside React state, published at 4 Hz.
   const metricsRef = useRef({
     cameraTimestamps: [] as number[],
     objectTimestamps: [] as number[],
     faceTimestamps: [] as number[],
+    recognitionTimestamps: [] as number[],
     objectSampleCount: 0,
     avgObjectLatencyMs: 0,
     avgFaceLatencyMs: 0,
+    avgRecognitionLatencyMs: 0,
     frameProcessingLatencyMs: 0,
     droppedFrames: 0,
     objectBackend: 'unknown' as ExecutionBackend,
     faceBackend: 'unknown' as ExecutionBackend,
+    recognitionBackend: 'unknown' as ExecutionBackend,
     objectWorkerStatus: 'idle' as WorkerStatus,
     objectModelState: 'idle' as ModelLoadState,
     faceModelState: 'idle' as ModelLoadState,
+    recognitionModelState: 'idle' as ModelLoadState,
     activeMaxWidth: INITIAL_MAX_WIDTH,
     targetObjectIntervalMs: INITIAL_OBJECT_INTERVAL_MS,
     targetFaceIntervalMs: MIN_FACE_INTERVAL_MS,
@@ -137,11 +185,17 @@ export function useContinuousPerception({
   });
 
   const workerClientRef = useRef<ObjectDetectionWorkerClient | null>(null);
+  const recognitionClientRef = useRef<FaceRecognitionWorkerClient | null>(null);
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const faceCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const faceBusyRef = useRef(false);
   const bitmapPendingRef = useRef(false);
   const frameSeqRef = useRef(0);
+  const lastRecognitionAtRef = useRef(0);
+  const latestMatchBadgeRef = useRef<{
+    match: FaceRecognitionMatch;
+    at: number;
+  } | null>(null);
 
   const publishSummary = useCallback(() => {
     onDetectionUpdateRef.current?.({
@@ -155,7 +209,40 @@ export function useContinuousPerception({
     });
   }, []);
 
-  // Track foreground visibility to pause continuous inference when hidden/minimized.
+  const ensureRecognitionWorker = useCallback((): FaceRecognitionWorkerClient => {
+    if (!recognitionClientRef.current) {
+      recognitionClientRef.current = new FaceRecognitionWorkerClient({
+        onStatusChange: (modelState, backend, err) => {
+          metricsRef.current.recognitionModelState = modelState;
+          metricsRef.current.recognitionBackend = backend;
+          if (err) {
+            setRecognitionError(err);
+          } else if (modelState === 'ready') {
+            setRecognitionError(null);
+          }
+        },
+      });
+      recognitionClientRef.current.start();
+    }
+    return recognitionClientRef.current;
+  }, []);
+
+  // Warm up recognition worker automatically when registered profiles exist & camera is active.
+  useEffect(() => {
+    if (
+      cameraStatus === 'active' &&
+      recognitionEnabled &&
+      registeredProfiles.length > 0
+    ) {
+      ensureRecognitionWorker();
+    }
+  }, [
+    cameraStatus,
+    ensureRecognitionWorker,
+    recognitionEnabled,
+    registeredProfiles.length,
+  ]);
+
   useEffect(() => {
     const handleVisibility = () => {
       setIsVisible(document.visibilityState === 'visible');
@@ -166,32 +253,37 @@ export function useContinuousPerception({
     };
   }, []);
 
-  // Manage worker & continuous loop lifecycle tied to cameraStatus === 'active' && isVisible.
   useEffect(() => {
     const shouldRun = cameraStatus === 'active' && isVisible;
 
     if (!shouldRun) {
       metricsRef.current.captureMethod = 'idle';
       if (cameraStatus !== 'active') {
-        // Terminate worker and clear stale detections when camera stops.
         workerClientRef.current?.dispose();
         workerClientRef.current = null;
+        recognitionClientRef.current?.dispose();
+        recognitionClientRef.current = null;
         latestObjectsRef.current = [];
         latestFacesRef.current = [];
         latestObjectSummaryRef.current = '';
         latestFaceSummaryRef.current = '';
+        latestMatchBadgeRef.current = null;
         setLiveObjects([]);
         setLiveFaces([]);
         setObjectSummaryText('');
         setFaceSummaryText('');
+        setLastRecognitionMatch(null);
         metricsRef.current.objectWorkerStatus = 'terminated';
         metricsRef.current.objectModelState = 'idle';
+        metricsRef.current.recognitionModelState = 'idle';
         metricsRef.current.cameraTimestamps = [];
         metricsRef.current.objectTimestamps = [];
         metricsRef.current.faceTimestamps = [];
+        metricsRef.current.recognitionTimestamps = [];
         metricsRef.current.objectSampleCount = 0;
         metricsRef.current.avgObjectLatencyMs = 0;
         metricsRef.current.avgFaceLatencyMs = 0;
+        metricsRef.current.avgRecognitionLatencyMs = 0;
         metricsRef.current.frameProcessingLatencyMs = 0;
         metricsRef.current.droppedFrames = 0;
         metricsRef.current.activeMaxWidth = INITIAL_MAX_WIDTH;
@@ -201,15 +293,17 @@ export function useContinuousPerception({
           cameraFps: 0,
           objectFps: 0,
           faceFps: 0,
+          faceRecognitionFps: 0,
           avgObjectLatencyMs: 0,
           avgFaceLatencyMs: 0,
+          avgRecognitionLatencyMs: 0,
           frameProcessingLatencyMs: 0,
           droppedFrames: 0,
           activeResolution: { width: 640, height: 360 },
           captureMethod: 'idle',
-          objectWorkerStatus:
-            cameraStatus === 'idle' ? 'idle' : 'terminated',
+          objectWorkerStatus: cameraStatus === 'idle' ? 'idle' : 'terminated',
           objectModelState: 'idle',
+          recognitionModelState: 'idle',
         }));
       }
       return;
@@ -223,7 +317,6 @@ export function useContinuousPerception({
     let rafHandle: number | null = null;
     let faceTimerHandle: number | null = null;
 
-    // 1. Start dedicated Object Detection Web Worker.
     if (!workerClientRef.current) {
       setObjectModelError(null);
       workerClientRef.current = new ObjectDetectionWorkerClient({
@@ -249,10 +342,11 @@ export function useContinuousPerception({
           metricsRef.current.objectTimestamps.push(now);
           metricsRef.current.objectBackend = result.backend;
           metricsRef.current.objectSampleCount += 1;
-          metricsRef.current.frameProcessingLatencyMs =
-            Math.max(0, Date.now() - result.capturedAt);
+          metricsRef.current.frameProcessingLatencyMs = Math.max(
+            0,
+            Date.now() - result.capturedAt
+          );
 
-          // Skip initial shader/JIT warmup frame from steady-state EMA & adaptive downgrade.
           if (metricsRef.current.objectSampleCount > 1) {
             const prevAvg = metricsRef.current.avgObjectLatencyMs;
             const smoothed =
@@ -294,7 +388,6 @@ export function useContinuousPerception({
       workerClientRef.current.start();
     }
 
-    // 2. Preload MediaPipe VIDEO FaceDetector.
     if (metricsRef.current.faceModelState !== 'ready') {
       metricsRef.current.faceModelState = 'loading';
       setFaceModelError(null);
@@ -332,6 +425,89 @@ export function useContinuousPerception({
       return ref.current;
     };
 
+    const maybeRunFaceRecognition = (
+      faceCanvas: HTMLCanvasElement,
+      width: number,
+      height: number,
+      faces: DetectedFace[]
+    ) => {
+      if (
+        cancelled ||
+        pauseRecogRef.current ||
+        !recognitionEnabledRef.current ||
+        profilesRef.current.length === 0 ||
+        faces.length === 0
+      ) {
+        return;
+      }
+
+      // In Walk Mode, yield recognition if object inference is running hot (>185 ms).
+      if (
+        activeModeRef.current === 'WALK' &&
+        metricsRef.current.avgObjectLatencyMs > 185
+      ) {
+        return;
+      }
+
+      const client = recognitionClientRef.current;
+      if (!client || client.isBusy()) return;
+      if (client.getState().modelState !== 'ready') return;
+
+      const minInterval =
+        activeModeRef.current === 'WALK'
+          ? WALK_RECOGNITION_INTERVAL_MS
+          : NORMAL_RECOGNITION_INTERVAL_MS;
+      const now = performance.now();
+      if (now - lastRecognitionAtRef.current < minInterval) return;
+
+      // Pick the largest detected face to identify.
+      const primaryFace = [...faces].sort(
+        (a, b) => b.bbox.width * b.bbox.height - a.bbox.width * a.bbox.height
+      )[0];
+      if (!primaryFace) return;
+
+      const aligned = assessAndAlignFace(
+        faceCanvas,
+        width,
+        height,
+        primaryFace,
+        false
+      );
+      if (!aligned || !aligned.quality.suitable) {
+        return;
+      }
+
+      lastRecognitionAtRef.current = now;
+      client
+        .extractEmbedding(aligned.imageData)
+        .then((res) => {
+          if (cancelled) return;
+          metricsRef.current.recognitionTimestamps.push(performance.now());
+          metricsRef.current.recognitionBackend = res.backend;
+          const prev = metricsRef.current.avgRecognitionLatencyMs;
+          metricsRef.current.avgRecognitionLatencyMs =
+            prev === 0 ? res.inferenceMs : prev * 0.7 + res.inferenceMs * 0.3;
+
+          const match = matchFaceEmbedding(
+            res.embedding,
+            profilesRef.current,
+            thresholdRef.current
+          );
+          latestMatchBadgeRef.current = { match, at: Date.now() };
+          setLastRecognitionMatch(match);
+          onRecognitionMatchRef.current?.(match);
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setRecognitionError(
+              err instanceof Error
+                ? err.message
+                : 'Face recognition error.'
+            );
+          }
+        });
+    };
+
     const runFaceSample = (
       sourceCanvas: HTMLCanvasElement,
       width: number,
@@ -349,7 +525,6 @@ export function useContinuousPerception({
       }
       faceCtx.drawImage(sourceCanvas, 0, 0, width, height);
 
-      // Yield a macrotask tick so UI paint & video frame compositing remain unblocked.
       faceTimerHandle = window.setTimeout(() => {
         if (cancelled) {
           faceBusyRef.current = false;
@@ -372,11 +547,35 @@ export function useContinuousPerception({
               Math.max(MIN_FACE_INTERVAL_MS, Math.round(smoothed * 2.5))
             );
 
-            latestFacesRef.current = res.faces;
+            // Attach recent recognition match onto primary face if fresh (<2.5s).
+            const badge = latestMatchBadgeRef.current;
+            const annotatedFaces =
+              res.faces.length > 0 &&
+              badge &&
+              Date.now() - badge.at < 2500
+                ? res.faces.map((f, idx) =>
+                    idx === 0
+                      ? {
+                          ...f,
+                          matchStatus: badge.match.status,
+                          matchedName: badge.match.name,
+                          similarity: badge.match.similarity,
+                        }
+                      : f
+                  )
+                : res.faces;
+
+            if (res.faces.length === 0) {
+              latestMatchBadgeRef.current = null;
+            }
+
+            latestFacesRef.current = annotatedFaces;
             latestFaceSummaryRef.current = res.summaryText;
-            setLiveFaces(res.faces);
+            setLiveFaces(annotatedFaces);
             setFaceSummaryText(res.summaryText);
             publishSummary();
+
+            maybeRunFaceRecognition(faceCanvas, width, height, res.faces);
           })
           .catch((err) => {
             if (!cancelled) {
@@ -482,7 +681,6 @@ export function useContinuousPerception({
       rafHandle = window.requestAnimationFrame(onRaf);
     }
 
-    // Diagnostics publisher (~4 Hz).
     const diagTimer = window.setInterval(() => {
       if (cancelled) return;
       const now = performance.now();
@@ -501,15 +699,19 @@ export function useContinuousPerception({
         cameraFps: measureWindowFps(m.cameraTimestamps, now),
         objectFps: measureWindowFps(m.objectTimestamps, now),
         faceFps: measureWindowFps(m.faceTimestamps, now),
+        faceRecognitionFps: measureWindowFps(m.recognitionTimestamps, now),
         avgObjectLatencyMs: Math.round(m.avgObjectLatencyMs),
         avgFaceLatencyMs: Math.round(m.avgFaceLatencyMs),
+        avgRecognitionLatencyMs: Math.round(m.avgRecognitionLatencyMs),
         frameProcessingLatencyMs: Math.round(m.frameProcessingLatencyMs),
         droppedFrames: m.droppedFrames,
         objectBackend: m.objectBackend,
         faceBackend: m.faceBackend,
+        recognitionBackend: m.recognitionBackend,
         objectWorkerStatus: m.objectWorkerStatus,
         objectModelState: m.objectModelState,
         faceModelState: m.faceModelState,
+        recognitionModelState: m.recognitionModelState,
         activeResolution: activeDims,
         targetObjectIntervalMs: m.targetObjectIntervalMs,
         captureMethod: m.captureMethod,
@@ -523,10 +725,7 @@ export function useContinuousPerception({
         window.clearTimeout(faceTimerHandle);
       }
       const currentVideo = videoRef.current as VideoWithRVFC | null;
-      if (
-        rvfcHandle !== null &&
-        currentVideo?.cancelVideoFrameCallback
-      ) {
+      if (rvfcHandle !== null && currentVideo?.cancelVideoFrameCallback) {
         currentVideo.cancelVideoFrameCallback(rvfcHandle);
       }
       if (rafHandle !== null) {
@@ -535,11 +734,12 @@ export function useContinuousPerception({
     };
   }, [cameraStatus, isVisible, publishSummary, videoRef]);
 
-  // Terminate worker cleanly on unmount.
   useEffect(() => {
     return () => {
       workerClientRef.current?.dispose();
       workerClientRef.current = null;
+      recognitionClientRef.current?.dispose();
+      recognitionClientRef.current = null;
     };
   }, []);
 
@@ -551,7 +751,10 @@ export function useContinuousPerception({
     frameDimensions,
     objectModelError,
     faceModelError,
+    recognitionError,
+    lastRecognitionMatch,
     diagnostics,
+    ensureRecognitionWorker,
     isPausedBecauseHidden: !isVisible && cameraStatus === 'active',
   };
 }

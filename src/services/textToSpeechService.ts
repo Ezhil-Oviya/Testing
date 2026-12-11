@@ -36,16 +36,28 @@ export function selectPreferredVoice(
   );
 }
 
+export type SpeechPriority = 'low' | 'normal' | 'high';
+
 export interface SpeakOptions {
   force?: boolean;
+  priority?: SpeechPriority;
+  interrupt?: boolean;
   onStart?: () => void;
   onEnd?: () => void;
   onError?: (message: string) => void;
 }
 
+const PRIORITY_RANK: Record<SpeechPriority, number> = {
+  low: 0,
+  normal: 1,
+  high: 2,
+};
+
 class TextToSpeechManager {
   private lastSpokenText = '';
   private lastSpokenAt = 0;
+  private isCurrentlySpeaking = false;
+  private activePriority: SpeechPriority = 'normal';
 
   speak(text: string, settings: AudioSettings, options: SpeakOptions = {}): boolean {
     const trimmed = text.trim();
@@ -53,6 +65,18 @@ class TextToSpeechManager {
 
     if (!isSpeechSynthesisSupported()) {
       options.onError?.('Text-to-speech is not supported in this browser.');
+      return false;
+    }
+
+    const incomingPriority: SpeechPriority = options.priority ?? 'normal';
+    const shouldInterrupt = options.interrupt ?? true;
+
+    // Never allow lower-priority chatter to interrupt ongoing higher/equal-priority speech.
+    if (
+      this.isCurrentlySpeaking &&
+      (!shouldInterrupt ||
+        PRIORITY_RANK[incomingPriority] < PRIORITY_RANK[this.activePriority])
+    ) {
       return false;
     }
 
@@ -81,13 +105,20 @@ class TextToSpeechManager {
     utterance.pitch = Math.min(1.5, Math.max(0.5, settings.pitch));
     utterance.volume = Math.min(1, Math.max(0, settings.volume));
 
+    this.activePriority = incomingPriority;
+
     utterance.onstart = () => {
+      this.isCurrentlySpeaking = true;
       options.onStart?.();
     };
     utterance.onend = () => {
+      this.isCurrentlySpeaking = false;
+      this.activePriority = 'normal';
       options.onEnd?.();
     };
     utterance.onerror = (event) => {
+      this.isCurrentlySpeaking = false;
+      this.activePriority = 'normal';
       // 'interrupted' and 'canceled' happen normally when user stops or starts a new speech.
       if (event.error === 'interrupted' || event.error === 'canceled') {
         options.onEnd?.();
@@ -106,6 +137,8 @@ class TextToSpeechManager {
 
   stop(): void {
     if (!isSpeechSynthesisSupported()) return;
+    this.isCurrentlySpeaking = false;
+    this.activePriority = 'normal';
     window.speechSynthesis.cancel();
   }
 }

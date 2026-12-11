@@ -1,5 +1,5 @@
 import React from 'react';
-import { Mic, MicOff, Send } from 'lucide-react';
+import { Ear, Mic, MicOff, Send } from 'lucide-react';
 
 const SAMPLE_QUESTIONS = [
   'What is in front of me?',
@@ -12,6 +12,8 @@ interface VoiceControlsProps {
   supported: boolean;
   isPreparing: boolean;
   isListening: boolean;
+  wakeWordEnabled: boolean;
+  isWakeWordListening: boolean;
   transcript: string;
   onTranscriptChange: (value: string) => void;
   error: string | null;
@@ -19,6 +21,7 @@ interface VoiceControlsProps {
   hasFrameOrActiveCamera: boolean;
   onStartListening: () => void;
   onStopListening: () => void;
+  onToggleWakeWord: () => void;
   onSubmitQuestion: (question: string) => void;
 }
 
@@ -26,6 +29,8 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
   supported,
   isPreparing,
   isListening,
+  wakeWordEnabled,
+  isWakeWordListening,
   transcript,
   onTranscriptChange,
   error,
@@ -33,6 +38,7 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
   hasFrameOrActiveCamera,
   onStartListening,
   onStopListening,
+  onToggleWakeWord,
   onSubmitQuestion,
 }) => {
   const handleFormSubmit = (e: React.FormEvent) => {
@@ -59,23 +65,31 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
               ? 'border-emerald-400 bg-emerald-950 text-emerald-200'
               : isPreparing
               ? 'border-amber-400 bg-amber-950 text-amber-200'
+              : wakeWordEnabled && isWakeWordListening
+              ? 'border-cyan-400 bg-cyan-950 text-cyan-200'
+              : wakeWordEnabled
+              ? 'border-cyan-500/60 bg-slate-800 text-cyan-200'
               : 'border-slate-500 bg-slate-800 text-slate-200'
           }`}
           role="status"
           aria-live="polite"
         >
           {isPreparing
-            ? 'Mic Starting…'
+            ? 'Beep Cue…'
             : isListening
             ? 'Listening…'
+            : wakeWordEnabled && isWakeWordListening
+            ? 'Wake Word "kural" Active'
+            : wakeWordEnabled
+            ? 'Wake Word "kural" Paused'
             : supported
             ? 'Mic Ready'
             : 'Text Mode'}
         </span>
       </div>
 
-      {/* Large Microphone Control */}
-      <div className="mb-4">
+      {/* Large Microphone & Hands-Free Wake Word Controls */}
+      <div className="mb-4 space-y-2.5">
         {!isPreparing && !isListening ? (
           <button
             type="button"
@@ -102,9 +116,36 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
           >
             <MicOff className="h-7 w-7 shrink-0" aria-hidden="true" />
             <span>
-              {isPreparing ? 'Mic Started — Wait to Speak… (Cancel)' : 'Stop Listening'}
+              {isPreparing ? 'Wait for Beep… (Cancel)' : 'Stop Listening'}
             </span>
           </button>
+        )}
+
+        {supported && (
+          <div>
+            <button
+              type="button"
+              onClick={onToggleWakeWord}
+              aria-pressed={wakeWordEnabled}
+              className={`inline-flex min-h-14 w-full items-center justify-center gap-2.5 rounded-xl border-2 px-4 py-3 text-base font-bold transition-colors ${
+                wakeWordEnabled
+                  ? 'border-cyan-400 bg-cyan-950/90 text-cyan-100 hover:bg-cyan-900'
+                  : 'border-slate-500 bg-slate-800 text-slate-100 hover:border-cyan-400 hover:bg-slate-700'
+              }`}
+            >
+              <Ear className="h-5 w-5 shrink-0" aria-hidden="true" />
+              <span>
+                {wakeWordEnabled
+                  ? 'Disable Hands-Free "kural" Wake Word'
+                  : 'Enable Hands-Free "kural" Wake Word'}
+              </span>
+            </button>
+            <p className="mt-1.5 text-xs text-slate-300">
+              {wakeWordEnabled
+                ? 'Say "kural" (ku-ral) to trigger the beep and activate voice commands hands-free.'
+                : 'Recording starts immediately after a short beep. Enable "kural" (ku-ral) for hands-free activation.'}
+            </p>
+          </div>
         )}
       </div>
 
@@ -159,7 +200,14 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
 
       {/* Accessible Quick Question Chips */}
       <div className="mt-4">
-        <p className="mb-2 text-sm font-bold text-slate-300">Quick questions:</p>
+        <p className="mb-2 text-sm font-bold text-slate-300">
+          Voice commands &amp; quick questions:
+        </p>
+        <p className="mb-2 text-xs text-slate-400">
+          Voice commands: &ldquo;Start walk mode&rdquo;, &ldquo;Stop walk
+          mode&rdquo;, &ldquo;Register a new person&rdquo;, &ldquo;The
+          person&apos;s name is …&rdquo;
+        </p>
         <div className="flex flex-wrap gap-2">
           {SAMPLE_QUESTIONS.map((sample) => (
             <button

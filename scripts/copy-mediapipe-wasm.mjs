@@ -35,6 +35,14 @@ const tfWasmCount = copyAssets(
   (name) => name.endsWith('.wasm')
 );
 
+const ortCount = copyAssets(
+  path.join(rootDir, 'node_modules', 'onnxruntime-web', 'dist'),
+  path.join(rootDir, 'public', 'ort-wasm'),
+  (name) =>
+    name === 'ort-wasm-simd-threaded.wasm' ||
+    name === 'ort-wasm-simd-threaded.mjs'
+);
+
 console.log(
-  `[sightmate] Copied ${mpCount} MediaPipe WASM files and ${tfWasmCount} TF.js WASM files`
+  `[sightmate] Copied ${mpCount} MediaPipe, ${tfWasmCount} TF.js, and ${ortCount} ORT WASM/MJS files`
 );

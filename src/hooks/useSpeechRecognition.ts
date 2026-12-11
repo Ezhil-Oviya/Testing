@@ -3,14 +3,13 @@ import {
   isSpeechRecognitionSupported,
   speechRecognitionService,
 } from '../services/speechRecognitionService';
-import {
-  isSpeechSynthesisSupported,
-  textToSpeechService,
-} from '../services/textToSpeechService';
+import { textToSpeechService } from '../services/textToSpeechService';
 import type { AudioSettings } from '../types/conversation';
+import { playMicBeep } from '../utils/audioCue';
 
 export interface UseSpeechRecognitionOptions {
   audioSettings: AudioSettings;
+  pauseWakeWord?: boolean;
   onFinalTranscript?: (transcript: string) => void;
   onStatusAnnouncement?: (text: string, speakAloud?: boolean) => void;
 }
@@ -20,19 +19,22 @@ export function useSpeechRecognition(
 ) {
   const [isPreparing, setIsPreparing] = useState(false);
   const [isListening, setIsListening] = useState(false);
+  const [wakeWordEnabled, setWakeWordEnabled] = useState(false);
+  const [isWakeWordListening, setIsWakeWordListening] = useState(false);
   const [transcript, setTranscript] = useState('');
   const [error, setError] = useState<string | null>(null);
   const supported = isSpeechRecognitionSupported();
 
   const startSeqRef = useRef(0);
-  const cueTimerRef = useRef<number | null>(null);
+  const beepAbortRef = useRef<AbortController | null>(null);
+  const wakeResumeTimerRef = useRef<number | null>(null);
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
-  const clearCueTimer = useCallback(() => {
-    if (cueTimerRef.current !== null) {
-      window.clearTimeout(cueTimerRef.current);
-      cueTimerRef.current = null;
+  const abortPendingBeep = useCallback(() => {
+    if (beepAbortRef.current) {
+      beepAbortRef.current.abort();
+      beepAbortRef.current = null;
     }
   }, []);
 
@@ -92,71 +94,177 @@ export function useSpeechRecognition(
       return;
     }
 
-    clearCueTimer();
+    abortPendingBeep();
+    speechRecognitionService.stopWakeWordListener();
+    setIsWakeWordListening(false);
     speechRecognitionService.abort();
+    textToSpeechService.stop();
+
     const seq = ++startSeqRef.current;
+    const controller = new AbortController();
+    beepAbortRef.current = controller;
 
     setError(null);
     setTranscript('');
     setIsListening(false);
-
-    if (!isSpeechSynthesisSupported()) {
-      beginRecognition(seq);
-      return;
-    }
-
     setIsPreparing(true);
-    optionsRef.current.onStatusAnnouncement?.('Mic started', false);
 
-    let settled = false;
-    const finishCue = () => {
-      if (settled) return;
-      settled = true;
-      clearCueTimer();
-      beginRecognition(seq);
-    };
-
-    // Safety fallback in case a browser speech engine fails to fire utterance.onend.
-    cueTimerRef.current = window.setTimeout(finishCue, 4000);
-
-    const started = textToSpeechService.speak(
-      'Mic started',
-      optionsRef.current.audioSettings,
-      {
-        force: true,
-        onEnd: finishCue,
-        onError: finishCue,
-      }
+    const beepVolume = Math.max(
+      0.08,
+      Math.min(0.45, (optionsRef.current.audioSettings?.volume ?? 1) * 0.3)
     );
 
-    if (!started) {
-      finishCue();
-    }
-  }, [beginRecognition, clearCueTimer, supported]);
+    void playMicBeep({
+      volume: beepVolume,
+      signal: controller.signal,
+    }).finally(() => {
+      if (beepAbortRef.current === controller) {
+        beepAbortRef.current = null;
+      }
+      if (startSeqRef.current !== seq) {
+        setIsPreparing(false);
+        return;
+      }
+      beginRecognition(seq);
+    });
+  }, [abortPendingBeep, beginRecognition, supported]);
 
   const stopListening = useCallback(() => {
     startSeqRef.current += 1;
-    clearCueTimer();
-    if (isPreparing) {
-      textToSpeechService.stop();
-    }
+    abortPendingBeep();
     speechRecognitionService.stop();
     setIsPreparing(false);
     setIsListening(false);
-  }, [clearCueTimer, isPreparing]);
+  }, [abortPendingBeep]);
+
+  const toggleWakeWord = useCallback(() => {
+    if (!supported) {
+      const msg =
+        'Voice input is not supported in this browser. Please type your question below.';
+      setError(msg);
+      optionsRef.current.onStatusAnnouncement?.(msg, true);
+      return;
+    }
+
+    setError(null);
+    setWakeWordEnabled((prev) => {
+      const next = !prev;
+      if (!next) {
+        speechRecognitionService.stopWakeWordListener();
+        setIsWakeWordListening(false);
+      } else {
+        optionsRef.current.onStatusAnnouncement?.(
+          'Wake word listening enabled. Say kural to activate the microphone.',
+          false
+        );
+      }
+      return next;
+    });
+  }, [supported]);
+
+  useEffect(() => {
+    if (wakeResumeTimerRef.current !== null) {
+      window.clearTimeout(wakeResumeTimerRef.current);
+      wakeResumeTimerRef.current = null;
+    }
+
+    const shouldPause =
+      !supported ||
+      !wakeWordEnabled ||
+      isPreparing ||
+      isListening ||
+      Boolean(options.pauseWakeWord);
+
+    if (shouldPause) {
+      speechRecognitionService.stopWakeWordListener();
+      setIsWakeWordListening(false);
+      return;
+    }
+
+    // Small settle delay ensures recent TTS or mic stop finishes before resuming wake-word capture.
+    wakeResumeTimerRef.current = window.setTimeout(() => {
+      wakeResumeTimerRef.current = null;
+      speechRecognitionService.startWakeWordListener({
+        onListeningChange: (listening) => {
+          setIsWakeWordListening(listening);
+        },
+        onWakeWord: (trailingCommand) => {
+          setIsWakeWordListening(false);
+          if (!trailingCommand) {
+            startListening();
+            return;
+          }
+
+          // User spoke "kural <command>" in a single breath: play confirmation beep, then run command.
+          abortPendingBeep();
+          textToSpeechService.stop();
+          const seq = ++startSeqRef.current;
+          const controller = new AbortController();
+          beepAbortRef.current = controller;
+
+          setError(null);
+          setTranscript(trailingCommand);
+          setIsPreparing(true);
+
+          const beepVolume = Math.max(
+            0.08,
+            Math.min(0.45, (optionsRef.current.audioSettings?.volume ?? 1) * 0.3)
+          );
+
+          void playMicBeep({
+            volume: beepVolume,
+            signal: controller.signal,
+          }).finally(() => {
+            if (beepAbortRef.current === controller) {
+              beepAbortRef.current = null;
+            }
+            setIsPreparing(false);
+            if (startSeqRef.current !== seq) return;
+            optionsRef.current.onFinalTranscript?.(trailingCommand);
+          });
+        },
+        onFatalError: (_code, message) => {
+          setWakeWordEnabled(false);
+          setIsWakeWordListening(false);
+          setError(message);
+          optionsRef.current.onStatusAnnouncement?.(message, true);
+        },
+      });
+    }, 300);
+
+    return () => {
+      if (wakeResumeTimerRef.current !== null) {
+        window.clearTimeout(wakeResumeTimerRef.current);
+        wakeResumeTimerRef.current = null;
+      }
+    };
+  }, [
+    abortPendingBeep,
+    isListening,
+    isPreparing,
+    options.pauseWakeWord,
+    startListening,
+    supported,
+    wakeWordEnabled,
+  ]);
 
   useEffect(() => {
     return () => {
       startSeqRef.current += 1;
-      clearCueTimer();
+      abortPendingBeep();
+      speechRecognitionService.stopWakeWordListener();
       speechRecognitionService.abort();
     };
-  }, [clearCueTimer]);
+  }, [abortPendingBeep]);
 
   return {
     supported,
     isPreparing,
     isListening,
+    wakeWordEnabled,
+    isWakeWordListening,
+    toggleWakeWord,
+    setWakeWordEnabled,
     transcript,
     setTranscript,
     error,

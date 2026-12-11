@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   getAvailableEnglishVoices,
   isSpeechSynthesisSupported,
+  type SpeechPriority,
   textToSpeechService,
 } from '../services/textToSpeechService';
 import type { AudioSettings } from '../types/conversation';
@@ -75,7 +76,15 @@ export function useTextToSpeech() {
   }, [settings]);
 
   const speak = useCallback(
-    (text: string, options: { force?: boolean; trackAsResponse?: boolean } = {}) => {
+    (
+      text: string,
+      options: {
+        force?: boolean;
+        trackAsResponse?: boolean;
+        priority?: SpeechPriority;
+        interrupt?: boolean;
+      } = {}
+    ) => {
       const trimmed = text.trim();
       if (!trimmed) return;
 
@@ -86,6 +95,8 @@ export function useTextToSpeech() {
       setTtsError(null);
       textToSpeechService.speak(trimmed, settings, {
         force: options.force,
+        priority: options.priority,
+        interrupt: options.interrupt,
         onStart: () => setIsSpeaking(true),
         onEnd: () => setIsSpeaking(false),
         onError: (msg) => {

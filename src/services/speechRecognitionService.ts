@@ -83,10 +83,76 @@ function mapRecognitionError(errorCode: string): string {
   }
 }
 
+export interface WakeWordMatch {
+  detected: boolean;
+  command: string;
+  exact?: boolean;
+}
+
+// Direct Tamil-origin "kural" (pronounced ku-ral: குரல் / குறள்) spellings.
+const KURAL_EXACT_PATTERN =
+  /(?:^|[\s"'.,!?;:(\[-])((?:k+u+[\s-]?r+[a]+l+u*|குரல்|குறள்))(?=$|[\s"'.,!?;:)\]-])/iu;
+
+// Common English / Indian-English Web Speech API phonetic transcriptions for "ku-ral"
+// (e.g. kooral, kurral, koral, kurel, coral, choral, cural, qural, quoral, gural, kurl, curl).
+const KURAL_PHONETIC_PATTERN =
+  /(?:^|[\s"'.,!?;:(\[-])((?:(?:k|c|q|ch)(?:u|oo|uo|o)|g(?:u|oo))[\s-]?r+(?:a|aa|e|o|u)?l+(?:u|e)?)(?=$|[\s"'.,!?;:)\]-])/iu;
+
+/**
+ * Checks whether a transcript contains the secret wake word "kural" (pronounced ku-ral)
+ * or its common ASR phonetic equivalents, and extracts any trailing command.
+ */
+export function extractKuralWakeCommand(text: string): WakeWordMatch | null {
+  const trimmed = text.normalize('NFC').trim();
+  if (!trimmed) return null;
+
+  const exactMatch = KURAL_EXACT_PATTERN.exec(trimmed);
+  const match = exactMatch ?? KURAL_PHONETIC_PATTERN.exec(trimmed);
+  if (!match || match.index === undefined || !match[1]) {
+    return null;
+  }
+
+  const tokenStart = match.index + (match[0].length - match[1].length);
+  const afterWakeWord = trimmed
+    .slice(tokenStart + match[1].length)
+    .replace(/^[\s,.:;!?-]+/, '')
+    .trim();
+
+  return {
+    detected: true,
+    command: afterWakeWord,
+    exact: Boolean(exactMatch),
+  };
+}
+
+export interface WakeWordCallbacks {
+  onListeningChange?: (listening: boolean) => void;
+  onWakeWord: (trailingCommand: string) => void;
+  onFatalError?: (errorCode: string, message: string) => void;
+}
+
 class SpeechRecognitionManager {
   private recognition: SpeechRecognitionInstanceLike | null = null;
   private latestTranscript = '';
   private emittedFinal = false;
+
+  private wakeRecognition: SpeechRecognitionInstanceLike | null = null;
+  private wakeActive = false;
+  private wakeCallbacks: WakeWordCallbacks | null = null;
+  private wakeRestartTimer: number | null = null;
+  private wakeInterimTimer: number | null = null;
+  private wakeTriggered = false;
+
+  private clearWakeTimers(): void {
+    if (this.wakeRestartTimer !== null) {
+      window.clearTimeout(this.wakeRestartTimer);
+      this.wakeRestartTimer = null;
+    }
+    if (this.wakeInterimTimer !== null) {
+      window.clearTimeout(this.wakeInterimTimer);
+      this.wakeInterimTimer = null;
+    }
+  }
 
   start(callbacks: SpeechRecognitionCallbacks): void {
     const Constructor = getSpeechRecognitionConstructor();
@@ -98,7 +164,9 @@ class SpeechRecognitionManager {
       return;
     }
 
-    this.stop();
+    // Ensure passive wake-word listening yields the microphone cleanly.
+    this.stopWakeWordListener();
+    this.abort();
     this.latestTranscript = '';
     this.emittedFinal = false;
 
@@ -174,6 +242,165 @@ class SpeechRecognitionManager {
       // Ignore invalid state errors.
     }
     this.recognition = null;
+  }
+
+  startWakeWordListener(callbacks: WakeWordCallbacks): void {
+    const Constructor = getSpeechRecognitionConstructor();
+    if (!Constructor) {
+      callbacks.onFatalError?.(
+        'unsupported',
+        'Wake word listening is not supported in this browser.'
+      );
+      return;
+    }
+
+    // Never run wake-word listener concurrently with active command capture.
+    if (this.recognition) {
+      return;
+    }
+
+    this.wakeCallbacks = callbacks;
+    if (this.wakeActive && this.wakeRecognition) {
+      return;
+    }
+
+    this.wakeActive = true;
+    this.wakeTriggered = false;
+    this.clearWakeTimers();
+    this.spawnWakeRecognition(Constructor);
+  }
+
+  private spawnWakeRecognition(Constructor: SpeechRecognitionConstructor): void {
+    if (!this.wakeActive || this.recognition) return;
+
+    if (this.wakeRecognition) {
+      try {
+        this.wakeRecognition.abort();
+      } catch {
+        // Ignore cleanup errors.
+      }
+      this.wakeRecognition = null;
+    }
+
+    const recognition = new Constructor();
+    recognition.lang =
+      typeof navigator !== 'undefined' && navigator.language?.startsWith('en')
+        ? navigator.language
+        : 'en-US';
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 5;
+
+    const triggerWake = (trailingCommand: string) => {
+      if (this.wakeTriggered || !this.wakeActive) return;
+      this.wakeTriggered = true;
+      const cb = this.wakeCallbacks;
+      this.stopWakeWordListener();
+      cb?.onWakeWord(trailingCommand);
+    };
+
+    recognition.onstart = () => {
+      if (this.wakeActive) {
+        this.wakeCallbacks?.onListeningChange?.(true);
+      }
+    };
+
+    recognition.onresult = (event) => {
+      if (!this.wakeActive || this.wakeTriggered) return;
+
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        let matched: WakeWordMatch | null = null;
+
+        for (let alt = 0; alt < result.length; alt++) {
+          const candidate = result[alt]?.transcript ?? '';
+          const parsed = extractKuralWakeCommand(candidate);
+          if (parsed?.detected) {
+            if (parsed.exact) {
+              matched = parsed;
+              break;
+            }
+            if (!matched) {
+              matched = parsed;
+            }
+          }
+        }
+
+        if (!matched) continue;
+
+        if (result.isFinal) {
+          this.clearWakeTimers();
+          triggerWake(matched.command);
+          return;
+        }
+
+        // Brief settle delay on interim matches so "kural <command>" is not cut mid-phrase,
+        // while standalone "kural" (ku-ral) still activates promptly.
+        if (this.wakeInterimTimer !== null) {
+          window.clearTimeout(this.wakeInterimTimer);
+        }
+        const capturedCommand = matched.command;
+        this.wakeInterimTimer = window.setTimeout(() => {
+          this.wakeInterimTimer = null;
+          triggerWake(capturedCommand);
+        }, 420);
+        return;
+      }
+    };
+
+    recognition.onerror = (event) => {
+      this.clearWakeTimers();
+      this.wakeCallbacks?.onListeningChange?.(false);
+
+      if (
+        event.error === 'not-allowed' ||
+        event.error === 'service-not-allowed' ||
+        event.error === 'audio-capture'
+      ) {
+        const cb = this.wakeCallbacks;
+        this.stopWakeWordListener();
+        cb?.onFatalError?.(event.error, mapRecognitionError(event.error));
+      }
+    };
+
+    recognition.onend = () => {
+      this.wakeRecognition = null;
+      this.wakeCallbacks?.onListeningChange?.(false);
+
+      if (!this.wakeActive || this.wakeTriggered || this.recognition) {
+        return;
+      }
+
+      this.wakeRestartTimer = window.setTimeout(() => {
+        this.wakeRestartTimer = null;
+        if (!this.wakeActive || this.wakeTriggered || this.recognition) return;
+        const NextCtor = getSpeechRecognitionConstructor();
+        if (NextCtor) {
+          this.spawnWakeRecognition(NextCtor);
+        }
+      }, 250);
+    };
+
+    this.wakeRecognition = recognition;
+    try {
+      recognition.start();
+    } catch {
+      this.wakeRecognition = null;
+      this.wakeCallbacks?.onListeningChange?.(false);
+    }
+  }
+
+  stopWakeWordListener(): void {
+    this.wakeActive = false;
+    this.wakeCallbacks?.onListeningChange?.(false);
+    this.clearWakeTimers();
+    if (!this.wakeRecognition) return;
+    try {
+      this.wakeRecognition.abort();
+    } catch {
+      // Ignore invalid state errors.
+    }
+    this.wakeRecognition = null;
   }
 }
 

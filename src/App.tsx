@@ -1,24 +1,48 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, Wifi, WifiOff } from 'lucide-react';
+import {
+  Camera,
+  Download,
+  Footprints,
+  Mic,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
 import { AudioControls } from './components/AudioControls';
 import { CameraView } from './components/CameraView';
 import { ChatInterface } from './components/ChatInterface';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
 import { FaceDetectionPanel } from './components/FaceDetectionPanel';
+import { FaceRegistrationPanel } from './components/FaceRegistrationPanel';
 import { ObjectDetectionPanel } from './components/ObjectDetectionPanel';
 import { SceneDescription } from './components/SceneDescription';
 import { VoiceControls } from './components/VoiceControls';
 import { useCamera } from './hooks/useCamera';
 import { useContinuousPerception } from './hooks/useContinuousPerception';
+import { useFaceRegistration } from './hooks/useFaceRegistration';
 import { useSpeechRecognition } from './hooks/useSpeechRecognition';
 import { useTextToSpeech } from './hooks/useTextToSpeech';
 import { buildScopedConversationHistory } from './services/conversationService';
 import { detectFacesInImage } from './services/faceDetectionService';
+import {
+  DEFAULT_RECOGNITION_THRESHOLD,
+  FaceIdentityAnnouncer,
+} from './services/faceRecognitionService';
 import { detectObjectsInImage } from './services/objectDetectionService';
 import { analyzeSceneWithBackend } from './services/sceneAnalysisService';
+import { parseVoiceCommand } from './services/voiceCommandService';
+import { WalkObstacleTracker } from './services/walkModeService';
 import type { CapturedFrame } from './types/camera';
 import type { ChatMessage } from './types/conversation';
-import type { DetectionSummary } from './types/detection';
+import type {
+  AppMode,
+  DetectionSummary,
+  TrackedObstacle,
+} from './types/detection';
+import type { FaceRecognitionMatch } from './types/faceRecognition';
+import {
+  queryMediaPermission,
+  type PermissionStateResult,
+} from './utils/permissions';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -104,19 +128,32 @@ export function App() {
   const [installPrompt, setInstallPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
 
+  const [activeMode, setActiveMode] = useState<AppMode>('NORMAL');
   const [liveAnnouncement, setLiveAnnouncement] = useState<string>('');
   const [showDiagnostics, setShowDiagnostics] = useState<boolean>(true);
   const [spokenAlertsEnabled, setSpokenAlertsEnabled] = useState<boolean>(false);
 
-  // Snapshot-scoped summary used when inspecting a captured frame or asking follow-ups.
+  const [cameraPermission, setCameraPermission] =
+    useState<PermissionStateResult>('unknown');
+  const [micPermission, setMicPermission] =
+    useState<PermissionStateResult>('unknown');
+
+  const [walkTracks, setWalkTracks] = useState<TrackedObstacle[]>([]);
+  const [lastWalkAlert, setLastWalkAlert] = useState<string | null>(null);
+
+  const [recognitionEnabled, setRecognitionEnabled] = useState<boolean>(true);
+  const [recognitionThreshold, setRecognitionThreshold] = useState<number>(
+    DEFAULT_RECOGNITION_THRESHOLD
+  );
+
   const [capturedSummary, setCapturedSummary] =
     useState<DetectionSummary>(EMPTY_DETECTIONS);
   const [analysedFrameId, setAnalysedFrameId] = useState<string | null>(null);
 
   const [sceneDescription, setSceneDescription] = useState<string | null>(null);
-  const [sceneSource, setSceneSource] = useState<'gemini' | 'local-fallback' | null>(
-    null
-  );
+  const [sceneSource, setSceneSource] = useState<
+    'gemini' | 'local-fallback' | null
+  >(null);
   const [sceneModelName, setSceneModelName] = useState<string | undefined>(
     undefined
   );
@@ -129,14 +166,31 @@ export function App() {
 
   const lastSpokenAlertByKeyRef = useRef<Map<string, number>>(new Map());
   const latestLiveSummaryRef = useRef<DetectionSummary>(EMPTY_DETECTIONS);
+  const walkTrackerRef = useRef<WalkObstacleTracker>(new WalkObstacleTracker());
+  const identityAnnouncerRef = useRef<FaceIdentityAnnouncer>(
+    new FaceIdentityAnnouncer()
+  );
+  const activeModeRef = useRef<AppMode>(activeMode);
+  activeModeRef.current = activeMode;
+  const isProcessingRef = useRef<boolean>(isProcessing);
+  isProcessingRef.current = isProcessing;
 
   const tts = useTextToSpeech();
 
   const announce = useCallback(
-    (text: string, speakAloud = false) => {
+    (
+      text: string,
+      speakAloud = false,
+      priority: 'low' | 'normal' | 'high' = 'normal',
+      interrupt = true
+    ) => {
       setLiveAnnouncement(text);
-      if (speakAloud && tts.settings.autoSpeak) {
-        tts.speak(text, { trackAsResponse: false });
+      if (speakAloud && (tts.settings.autoSpeak || priority === 'high')) {
+        tts.speak(text, {
+          trackAsResponse: false,
+          priority,
+          interrupt,
+        });
       }
     },
     [tts]
@@ -146,17 +200,63 @@ export function App() {
     onStatusAnnouncement: (text) => announce(text, true),
   });
 
-  // Pipeline A: Continuous real-time local perception (rVFC + Worker COCO-SSD + MediaPipe VIDEO).
+  const refreshPermissions = useCallback(async () => {
+    const [camPerm, mPerm] = await Promise.all([
+      queryMediaPermission('camera'),
+      queryMediaPermission('microphone'),
+    ]);
+    setCameraPermission(camPerm);
+    setMicPermission(mPerm);
+  }, []);
+
+  useEffect(() => {
+    void refreshPermissions();
+  }, [refreshPermissions, camera.status]);
+
+  // Ref for registration hook so continuous perception can pause background matching during enrolment.
+  const isRegisteringRef = useRef<boolean>(false);
+
+  // Ref holding latest registered profiles (populated below once registration hook runs).
+  const [registeredProfilesMirror, setRegisteredProfilesMirror] = useState<
+    ReturnType<typeof useFaceRegistration>['decryptedProfiles']
+  >([]);
+
   const handleContinuousDetectionUpdate = useCallback(
     (summary: DetectionSummary) => {
       latestLiveSummaryRef.current = summary;
 
-      // Baseline spoken notifications (only when explicitly enabled, never interrupting speech).
+      // Skip alerts while face registration is actively capturing.
+      if (isRegisteringRef.current) return;
+
+      // 1. Walk Mode Pipeline: continuous temporal tracking & directional alerts.
+      if (activeModeRef.current === 'WALK') {
+        const frameW = summary.frameWidth || 640;
+        const { tracks, alert } = walkTrackerRef.current.update(
+          summary.objects,
+          frameW
+        );
+        setWalkTracks(tracks);
+
+        if (alert) {
+          setLastWalkAlert(alert.message);
+          setLiveAnnouncement(alert.message);
+          // High-priority obstacle alerts may interrupt lower-priority speech,
+          // but should not interrupt an active high-priority warning unnecessarily.
+          tts.speak(alert.message, {
+            trackAsResponse: false,
+            priority: alert.priority,
+            interrupt: alert.priority === 'high',
+          });
+        }
+        return;
+      }
+
+      // 2. Normal Mode optional baseline spoken alerts (muted by default).
       if (
         !spokenAlertsEnabled ||
         !tts.settings.autoSpeak ||
         tts.isSpeaking ||
-        isProcessing
+        isProcessingRef.current
       ) {
         return;
       }
@@ -191,18 +291,124 @@ export function App() {
         const lastAt = lastSpokenAlertByKeyRef.current.get(alertKey) ?? 0;
         if (now - lastAt >= SPOKEN_ALERT_COOLDOWN_MS) {
           lastSpokenAlertByKeyRef.current.set(alertKey, now);
-          tts.speak(alertPhrase, { trackAsResponse: false });
+          tts.speak(alertPhrase, {
+            trackAsResponse: false,
+            priority: 'low',
+            interrupt: false,
+          });
         }
       }
     },
-    [isProcessing, spokenAlertsEnabled, tts]
+    [spokenAlertsEnabled, tts]
+  );
+
+  const handleRecognitionMatch = useCallback(
+    (match: FaceRecognitionMatch) => {
+      if (isRegisteringRef.current) return;
+      const evaluation = identityAnnouncerRef.current.evaluate(match);
+      if (!evaluation.shouldSpeak || !evaluation.message) return;
+
+      setLiveAnnouncement(evaluation.message);
+      // In Walk Mode, recognition uses normal/low priority so obstacle alerts stay dominant.
+      tts.speak(evaluation.message, {
+        trackAsResponse: false,
+        priority: activeModeRef.current === 'WALK' ? 'low' : 'normal',
+        interrupt: activeModeRef.current !== 'WALK',
+      });
+    },
+    [tts]
   );
 
   const perception = useContinuousPerception({
     videoRef: camera.videoRef,
     cameraStatus: camera.status,
+    activeMode,
+    registeredProfiles: registeredProfilesMirror,
+    recognitionEnabled,
+    recognitionThreshold,
+    pauseBackgroundRecognition: isRegisteringRef.current,
     onDetectionUpdate: handleContinuousDetectionUpdate,
+    onRecognitionMatch: handleRecognitionMatch,
   });
+
+  const handleStartCamera = useCallback(async () => {
+    const started = await camera.startCamera();
+    void refreshPermissions();
+    return started;
+  }, [camera, refreshPermissions]);
+
+  const registration = useFaceRegistration({
+    videoRef: camera.videoRef,
+    cameraStatus: camera.status,
+    onStartCamera: handleStartCamera,
+    onSpeakPrompt: (text, priority = 'normal') => {
+      setLiveAnnouncement(text);
+      tts.speak(text, {
+        trackAsResponse: false,
+        priority,
+        interrupt: true,
+      });
+    },
+    ensureRecognitionWorker: perception.ensureRecognitionWorker,
+  });
+
+  isRegisteringRef.current =
+    registration.regState === 'CAPTURING' ||
+    registration.regState === 'PROCESSING' ||
+    registration.regState === 'NAMING' ||
+    registration.regState === 'SAVING';
+
+  useEffect(() => {
+    setRegisteredProfilesMirror(registration.decryptedProfiles);
+  }, [registration.decryptedProfiles]);
+
+  // Mode activation / deactivation helpers with explicit state & spoken confirmation.
+  const activateWalkMode = useCallback(async () => {
+    if (activeModeRef.current === 'WALK') {
+      announce('Walk mode is already active.', true, 'normal', true);
+      return;
+    }
+
+    walkTrackerRef.current.reset();
+    setWalkTracks([]);
+    setLastWalkAlert(null);
+    setActiveMode('WALK');
+
+    if (camera.status !== 'active') {
+      await handleStartCamera();
+    }
+
+    const confirmation =
+      'Walk mode activated. Walking awareness is active. Please continue using your white cane or guide dog.';
+    setLiveAnnouncement(confirmation);
+    tts.speak(confirmation, {
+      force: true,
+      trackAsResponse: false,
+      priority: 'high',
+      interrupt: true,
+    });
+  }, [announce, camera.status, handleStartCamera, tts]);
+
+  const deactivateWalkMode = useCallback(() => {
+    if (activeModeRef.current === 'NORMAL') {
+      announce('Already in normal mode.', true, 'normal', true);
+      return;
+    }
+
+    walkTrackerRef.current.reset();
+    setWalkTracks([]);
+    setLastWalkAlert(null);
+    setActiveMode('NORMAL');
+
+    const confirmation = 'Walk mode deactivated. Returning to normal mode.';
+    setLiveAnnouncement(confirmation);
+    tts.speak(confirmation, {
+      force: true,
+      trackAsResponse: false,
+      priority: 'high',
+      interrupt: true,
+    });
+  }, [announce, tts]);
 
   // Track online/offline status and PWA install prompt.
   useEffect(() => {
@@ -224,21 +430,16 @@ export function App() {
     };
   }, []);
 
-  // Stop spoken alerts automatically if camera turns off.
   useEffect(() => {
-    if (camera.status !== 'active' && spokenAlertsEnabled) {
+    if (camera.status !== 'active') {
       setSpokenAlertsEnabled(false);
+      walkTrackerRef.current.reset();
+      identityAnnouncerRef.current.reset();
+      setWalkTracks([]);
+      setLastWalkAlert(null);
     }
-  }, [camera.status, spokenAlertsEnabled]);
+  }, [camera.status]);
 
-  const handleStartCamera = useCallback(async () => {
-    await camera.startCamera();
-  }, [camera]);
-
-  /**
-   * Snapshot detection fallback used only when a user asks about a stored
-   * captured frame while the camera is stopped or before Pipeline A has produced a result.
-   */
   const runStaticSnapshotDetection = useCallback(
     async (frame: CapturedFrame): Promise<DetectionSummary> => {
       const img = await loadImageElement(frame.dataUrl);
@@ -274,7 +475,7 @@ export function App() {
     []
   );
 
-  // Pipeline B: On-demand cloud scene understanding (completely decoupled from Pipeline A).
+  // Pipeline B: On-demand cloud scene understanding (does not block Pipeline A or Walk Mode).
   const handleDescribeSurroundings = useCallback(async () => {
     if (isProcessing) return;
 
@@ -298,7 +499,7 @@ export function App() {
         const msg =
           'Please start the camera first so SightMate can capture an image to describe.';
         setAnalysisError(msg);
-        announce(msg, true);
+        announce(msg, true, 'high');
         return;
       }
 
@@ -306,7 +507,6 @@ export function App() {
         setMessages([]);
       }
 
-      // Reuse latest live Pipeline A results immediately without stalling local perception.
       const liveSnapshot = latestLiveSummaryRef.current;
       const hasFreshLiveDetections =
         camera.status === 'active' &&
@@ -356,8 +556,9 @@ export function App() {
       );
 
       setLiveAnnouncement('Scene description ready.');
-      if (tts.settings.autoSpeak) {
-        tts.speak(response.answer);
+      // In Walk Mode, do not interrupt active walking alerts with lengthy descriptions.
+      if (tts.settings.autoSpeak && activeModeRef.current === 'NORMAL') {
+        tts.speak(response.answer, { priority: 'normal' });
       }
     } catch (err) {
       const msg =
@@ -383,9 +584,34 @@ export function App() {
 
   const handleSubmitQuestion = useCallback(
     async (rawQuestion: string) => {
-      const question = rawQuestion.trim();
-      if (!question || isProcessing) return;
+      const trimmed = rawQuestion.trim();
+      if (!trimmed || isProcessing) return;
 
+      // 1. Intercept Walk Mode & Face Registration voice/text commands first.
+      const command = parseVoiceCommand(trimmed, registration.regState);
+      if (command) {
+        switch (command.type) {
+          case 'ACTIVATE_WALK_MODE':
+            await activateWalkMode();
+            return;
+          case 'DEACTIVATE_WALK_MODE':
+            deactivateWalkMode();
+            return;
+          case 'START_FACE_REGISTRATION':
+            await registration.startRegistration({ viaVoice: true });
+            return;
+          case 'CANCEL_FACE_REGISTRATION':
+            registration.cancelRegistration();
+            announce('Face registration cancelled.', true, 'high');
+            return;
+          case 'PROVIDE_PERSON_NAME':
+            registration.setPendingName(command.name);
+            await registration.submitPersonName(command.name);
+            return;
+        }
+      }
+
+      // 2. Otherwise process as a normal scene Q&A request (Pipeline B).
       setAnalysisError(null);
       setAnalysisWarning(null);
       setIsProcessing(true);
@@ -408,7 +634,7 @@ export function App() {
           const msg =
             'No image is available yet. Please start the camera and capture a frame first.';
           setAnalysisError(msg);
-          announce(msg, true);
+          announce(msg, true, 'high');
           return;
         }
 
@@ -436,7 +662,7 @@ export function App() {
         const userMsg: ChatMessage = {
           id: crypto.randomUUID(),
           role: 'user',
-          text: question,
+          text: trimmed,
           timestamp: Date.now(),
           frameId: frame.id,
         };
@@ -452,7 +678,7 @@ export function App() {
         const response = await analyzeSceneWithBackend({
           frame,
           detectionSummary: summary,
-          question,
+          question: trimmed,
           conversationHistory: activeHistory,
           mode: 'question',
         });
@@ -472,7 +698,7 @@ export function App() {
         setLiveAnnouncement('Answer ready.');
 
         if (tts.settings.autoSpeak) {
-          tts.speak(response.answer);
+          tts.speak(response.answer, { priority: 'normal' });
         }
       } catch (err) {
         const msg =
@@ -487,13 +713,16 @@ export function App() {
       }
     },
     [
+      activateWalkMode,
       analysedFrameId,
       announce,
       camera,
       capturedSummary,
+      deactivateWalkMode,
       isOnline,
       isProcessing,
       messages,
+      registration,
       runStaticSnapshotDetection,
       tts,
     ]
@@ -504,8 +733,10 @@ export function App() {
 
   const speech = useSpeechRecognition({
     audioSettings: tts.settings,
+    pauseWakeWord: tts.isSpeaking || isProcessing,
     onFinalTranscript: (finalText) => {
       void submitRef.current(finalText);
+      void refreshPermissions();
     },
     onStatusAnnouncement: (text, speakAloud = true) =>
       announce(text, speakAloud),
@@ -572,11 +803,26 @@ export function App() {
               SightMate
             </h1>
             <p className="text-sm font-medium text-slate-300">
-              Continuous Real-Time Visual Assistance PWA
+              Visual Assistance PWA • Walk Mode &amp; Local Face Recognition
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Active Mode Badge */}
+            <div
+              role="status"
+              aria-live="polite"
+              className={`inline-flex items-center gap-2 rounded-full border-2 px-3.5 py-1.5 text-sm font-extrabold uppercase ${
+                activeMode === 'WALK'
+                  ? 'border-yellow-400 bg-yellow-400 text-slate-950'
+                  : 'border-sky-400 bg-sky-950 text-sky-200'
+              }`}
+            >
+              <Footprints className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{activeMode === 'WALK' ? 'Walk Mode' : 'Normal Mode'}</span>
+            </div>
+
+            {/* Online / Offline Badge */}
             <div
               role="status"
               aria-live="polite"
@@ -592,7 +838,7 @@ export function App() {
                 <WifiOff className="h-4 w-4 shrink-0" aria-hidden="true" />
               )}
               <span>
-                {isOnline ? 'Online' : 'Offline (Local detection only)'}
+                {isOnline ? 'Online' : 'Offline (Local only)'}
               </span>
             </div>
 
@@ -609,11 +855,37 @@ export function App() {
           </div>
         </div>
 
+        {/* Camera & Microphone Permission Status Strip */}
+        <div className="mx-auto mt-2.5 flex max-w-5xl flex-wrap items-center gap-3 text-xs font-semibold text-slate-300">
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1">
+            <Camera className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
+            <span>
+              Camera permission:{' '}
+              <strong className="capitalize text-white">
+                {camera.status === 'active'
+                  ? 'granted (active)'
+                  : camera.status === 'denied'
+                  ? 'denied'
+                  : cameraPermission}
+              </strong>
+            </span>
+          </span>
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1">
+            <Mic className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
+            <span>
+              Microphone permission:{' '}
+              <strong className="capitalize text-white">
+                {speech.supported ? micPermission : 'unsupported'}
+              </strong>
+            </span>
+          </span>
+        </div>
+
         {!isOnline && (
           <p className="mx-auto mt-2 max-w-5xl rounded-xl border border-amber-400/70 bg-amber-950/70 px-3.5 py-2 text-sm text-amber-100">
             Detailed Gemini scene understanding requires internet connectivity. Local
-            continuous object and face detection continue offline once models are
-            loaded.
+            continuous object, walk-mode obstacle alerts, and familiar face matching
+            continue offline once models are loaded.
           </p>
         )}
       </header>
@@ -623,23 +895,25 @@ export function App() {
         tabIndex={-1}
         className="mx-auto max-w-5xl space-y-5 px-4 py-5 pb-12"
       >
-        {/* Pipeline A (Live Camera + Worker Detection) & Pipeline B (On-Demand AI + Voice) */}
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
           <CameraView
             videoRef={camera.videoRef}
             status={camera.status}
             facingMode={camera.facingMode}
+            activeMode={activeMode}
             error={camera.error}
             capturedFrame={camera.capturedFrame}
             liveObjects={perception.liveObjects}
             liveFaces={perception.liveFaces}
             liveDimensions={perception.frameDimensions}
+            walkTracks={walkTracks}
+            lastWalkAlert={lastWalkAlert}
             capturedObjects={capturedSummary.objects}
             capturedFaces={capturedSummary.faces}
             isAnalysing={isProcessing}
             spokenAlertsEnabled={spokenAlertsEnabled}
             objectFps={perception.diagnostics.objectFps}
-            onStartCamera={handleStartCamera}
+            onStartCamera={() => void handleStartCamera()}
             onStopCamera={() => {
               setSpokenAlertsEnabled(false);
               camera.stopCamera();
@@ -658,9 +932,38 @@ export function App() {
                 return next;
               });
             }}
+            onToggleWalkMode={() => {
+              if (activeMode === 'WALK') {
+                deactivateWalkMode();
+              } else {
+                void activateWalkMode();
+              }
+            }}
           />
 
           <div className="space-y-5">
+            <VoiceControls
+              supported={speech.supported}
+              isPreparing={speech.isPreparing}
+              isListening={speech.isListening}
+              wakeWordEnabled={speech.wakeWordEnabled}
+              isWakeWordListening={speech.isWakeWordListening}
+              transcript={speech.transcript}
+              onTranscriptChange={speech.setTranscript}
+              error={speech.error}
+              isProcessing={isProcessing}
+              hasFrameOrActiveCamera={
+                canDescribe || registration.regState === 'NAMING'
+              }
+              onStartListening={speech.startListening}
+              onStopListening={speech.stopListening}
+              onToggleWakeWord={() => {
+                speech.toggleWakeWord();
+                void refreshPermissions();
+              }}
+              onSubmitQuestion={(q) => void handleSubmitQuestion(q)}
+            />
+
             <SceneDescription
               description={sceneDescription}
               source={sceneSource}
@@ -677,24 +980,39 @@ export function App() {
                 }
               }}
             />
-
-            <VoiceControls
-              supported={speech.supported}
-              isPreparing={speech.isPreparing}
-              isListening={speech.isListening}
-              transcript={speech.transcript}
-              onTranscriptChange={speech.setTranscript}
-              error={speech.error}
-              isProcessing={isProcessing}
-              hasFrameOrActiveCamera={canDescribe}
-              onStartListening={speech.startListening}
-              onStopListening={speech.stopListening}
-              onSubmitQuestion={(q) => void handleSubmitQuestion(q)}
-            />
           </div>
         </div>
 
-        {/* Performance Diagnostics Panel */}
+        {/* Familiar Person Registration & Encrypted Local Management */}
+        <FaceRegistrationPanel
+          regState={registration.regState}
+          requiredSamples={registration.requiredSamples}
+          samplesCollected={registration.samplesCollected}
+          consentConfirmed={registration.consentConfirmed}
+          onConsentChange={registration.setConsentConfirmed}
+          qualityFeedback={registration.qualityFeedback}
+          lastQuality={registration.lastQuality}
+          error={registration.error}
+          pendingName={registration.pendingName}
+          onPendingNameChange={registration.setPendingName}
+          registeredPeople={registration.registeredPeople}
+          recognitionEnabled={recognitionEnabled}
+          onToggleRecognition={setRecognitionEnabled}
+          recognitionThreshold={recognitionThreshold}
+          onChangeThreshold={setRecognitionThreshold}
+          lastRecognitionMatch={perception.lastRecognitionMatch}
+          recognitionError={perception.recognitionError}
+          onStartRegistration={(person) =>
+            void registration.startRegistration({ reRegisterPerson: person })
+          }
+          onCancelRegistration={registration.cancelRegistration}
+          onSubmitName={(name) => void registration.submitPersonName(name)}
+          onRenamePerson={(id, name) => void registration.renamePerson(id, name)}
+          onDeletePerson={(id, name) => void registration.deletePerson(id, name)}
+          onDeleteAll={() => void registration.deleteAllPeople()}
+        />
+
+        {/* Performance & Recognition Diagnostics */}
         <DiagnosticsPanel
           enabled={showDiagnostics}
           onToggle={() => setShowDiagnostics((prev) => !prev)}
@@ -766,9 +1084,10 @@ export function App() {
 
       <footer className="border-t border-slate-800 bg-slate-950 px-4 py-5 text-center text-sm text-slate-400">
         <p className="mx-auto max-w-3xl">
-          SightMate Continuous Perception Prototype — Local Web Worker inference runs
-          independently of on-demand Gemini scene understanding. Camera frames stay
-          in memory only and are never persisted.
+          SightMate Prototype — Walk Mode obstacle tracking and ArcFace
+          familiar-person recognition run locally in Web Workers. Registered facial
+          embeddings are AES-GCM encrypted in IndexedDB and never uploaded to
+          cloud services.
         </p>
       </footer>
     </div>

@@ -91,11 +91,18 @@ export const FaceDetectionPanel: React.FC<FaceDetectionPanelProps> = ({
                 >
                   <div>
                     <span className="font-bold text-white">
-                      Face {index + 1}
+                      {face.matchStatus === 'recognized' && face.matchedName
+                        ? face.matchedName
+                        : `Face ${index + 1}`}
                     </span>
                     <span className="ml-2 text-sm text-slate-300">
                       ({face.position})
                     </span>
+                    {face.matchStatus === 'uncertain' && (
+                      <span className="ml-2 rounded bg-amber-950 px-2 py-0.5 text-xs font-bold text-amber-200">
+                        Uncertain match
+                      </span>
+                    )}
                   </div>
                   <span className="font-mono text-base font-extrabold text-yellow-300">
                     {face.score !== null
@@ -108,8 +115,9 @@ export const FaceDetectionPanel: React.FC<FaceDetectionPanelProps> = ({
           )}
 
           <p className="text-xs text-slate-400">
-            Privacy notice: Face detection counts faces and positions locally in
-            memory only. No biometric recognition or facial embeddings are used.
+            Privacy notice: Face detection and optional familiar-person matching
+            run strictly locally in your browser. No raw facial images are saved or
+            uploaded to the cloud.
           </p>
         </div>
       )}

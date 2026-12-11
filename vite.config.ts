@@ -120,7 +120,7 @@ export default defineConfig(({ mode }) => {
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,webmanifest}'],
-          globIgnores: ['**/mediapipe/wasm/**', '**/tfjs-wasm/**'],
+          globIgnores: ['**/mediapipe/wasm/**', '**/tfjs-wasm/**', '**/ort-wasm/**'],
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
@@ -128,6 +128,20 @@ export default defineConfig(({ mode }) => {
               // Never cache private camera images or AI API responses
               urlPattern: /\/api\/.*/i,
               handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /\/ort-wasm\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'sightmate-ort-wasm-v1',
+                expiration: {
+                  maxEntries: 12,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
             },
             {
               urlPattern: /\/tfjs-wasm\/.*/i,
@@ -163,7 +177,7 @@ export default defineConfig(({ mode }) => {
               : []),
             {
               urlPattern:
-                /^https:\/\/(storage\.googleapis\.com\/(mediapipe-models|tfjs-models)|tfhub\.dev|www\.kaggle\.com|cdn\.jsdelivr\.net\/npm\/@mediapipe\/tasks-vision)\/.*/i,
+                /^https:\/\/(storage\.googleapis\.com\/(mediapipe-models|tfjs-models)|tfhub\.dev|www\.kaggle\.com|cdn\.jsdelivr\.net\/npm\/@mediapipe\/tasks-vision|huggingface\.co|cdn-lfs.*\.hf\.co)\/.*/i,
               handler: 'CacheFirst',
               options: {
                 cacheName: 'sightmate-ml-models-v1',

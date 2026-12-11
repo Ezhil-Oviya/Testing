@@ -107,6 +107,10 @@ function mapMediaPipeDetections(
       const box = detection.boundingBox!;
       const centerX = box.originX + box.width / 2;
       const score = detection.categories?.[0]?.score ?? null;
+      const keypoints = (detection.keypoints ?? []).map((kp) => ({
+        x: kp.x,
+        y: kp.y,
+      }));
       return {
         id: `face-${index}`,
         score,
@@ -117,6 +121,7 @@ function mapMediaPipeDetections(
           height: box.height,
         },
         position: getHorizontalPosition(centerX, imageWidth),
+        keypoints,
       };
     });
 

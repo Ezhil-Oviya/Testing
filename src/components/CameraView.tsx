@@ -5,7 +5,9 @@ import {
   Camera,
   CameraOff,
   Eye,
+  Footprints,
   RefreshCw,
+  ShieldAlert,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -14,7 +16,12 @@ import type {
   CameraStatus,
   CapturedFrame,
 } from '../types/camera';
-import type { DetectedFace, DetectedObject } from '../types/detection';
+import type {
+  AppMode,
+  DetectedFace,
+  DetectedObject,
+  TrackedObstacle,
+} from '../types/detection';
 
 interface BoundingBoxOverlayProps {
   width: number;
@@ -80,7 +87,14 @@ const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
         const labelY = Math.max(22, face.bbox.y - 6);
         const pct =
           face.score !== null ? ` ${Math.round(face.score * 100)}%` : '';
-        const text = `Face ${idx + 1}${pct}`;
+        const identity =
+          face.matchStatus === 'recognized' && face.matchedName
+            ? `${face.matchedName} (${Math.round((face.similarity ?? 0) * 100)}%)`
+            : face.matchStatus === 'uncertain'
+            ? `Uncertain (${Math.round((face.similarity ?? 0) * 100)}%)`
+            : `Face ${idx + 1}${pct}`;
+        const stroke =
+          face.matchStatus === 'recognized' ? '#34D399' : '#FACC15';
         return (
           <g key={face.id}>
             <rect
@@ -89,13 +103,13 @@ const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
               width={face.bbox.width}
               height={face.bbox.height}
               fill="none"
-              stroke="#FACC15"
+              stroke={stroke}
               strokeWidth={Math.max(2.5, safeW * 0.005)}
             />
             <rect
               x={face.bbox.x}
               y={Math.max(0, labelY - 20)}
-              width={Math.max(80, text.length * 9.5)}
+              width={Math.max(84, identity.length * 9.5)}
               height={22}
               fill="#0B1220"
               fillOpacity={0.85}
@@ -103,11 +117,11 @@ const BoundingBoxOverlay: React.FC<BoundingBoxOverlayProps> = ({
             <text
               x={face.bbox.x + 5}
               y={Math.max(15, labelY - 4)}
-              fill="#FACC15"
+              fill={stroke}
               fontSize={Math.max(13, safeW * 0.024)}
               fontWeight="700"
             >
-              {text}
+              {identity}
             </text>
           </g>
         );
@@ -120,11 +134,14 @@ interface CameraViewProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   status: CameraStatus;
   facingMode: CameraFacingMode;
+  activeMode: AppMode;
   error: string | null;
   capturedFrame: CapturedFrame | null;
   liveObjects: DetectedObject[];
   liveFaces: DetectedFace[];
   liveDimensions: { width: number; height: number };
+  walkTracks: TrackedObstacle[];
+  lastWalkAlert: string | null;
   capturedObjects: DetectedObject[];
   capturedFaces: DetectedFace[];
   isAnalysing: boolean;
@@ -136,17 +153,21 @@ interface CameraViewProps {
   onCaptureAndAnalyse: () => void;
   onClearFrame: () => void;
   onToggleSpokenAlerts: () => void;
+  onToggleWalkMode: () => void;
 }
 
 export const CameraView: React.FC<CameraViewProps> = ({
   videoRef,
   status,
   facingMode,
+  activeMode,
   error,
   capturedFrame,
   liveObjects,
   liveFaces,
   liveDimensions,
+  walkTracks,
+  lastWalkAlert,
   capturedObjects,
   capturedFaces,
   isAnalysing,
@@ -158,6 +179,7 @@ export const CameraView: React.FC<CameraViewProps> = ({
   onCaptureAndAnalyse,
   onClearFrame,
   onToggleSpokenAlerts,
+  onToggleWalkMode,
 }) => {
   const [viewMode, setViewMode] = useState<'live' | 'captured'>('live');
 
@@ -388,11 +410,86 @@ export const CameraView: React.FC<CameraViewProps> = ({
         )}
       </div>
 
-      {/* Baseline Spoken Obstacle Alerts Toggle (separate from continuous perception) */}
+      {/* Walk Mode Control & Directional Awareness Status */}
+      <div
+        className={`mt-4 rounded-xl border-2 p-3.5 ${
+          activeMode === 'WALK'
+            ? 'border-yellow-400 bg-yellow-950/30'
+            : 'border-slate-700 bg-slate-950/90'
+        }`}
+      >
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="inline-flex items-center gap-2 text-base font-bold text-white">
+            <Footprints className="h-5 w-5 text-yellow-400" aria-hidden="true" />
+            <span>Walk Mode (Continuous Obstacle Awareness)</span>
+          </h3>
+          <span
+            className={`rounded-full border px-2.5 py-0.5 text-xs font-extrabold uppercase ${
+              activeMode === 'WALK'
+                ? 'border-yellow-400 bg-yellow-400 text-slate-950'
+                : 'border-slate-600 bg-slate-800 text-slate-300'
+            }`}
+          >
+            {activeMode === 'WALK' ? 'WALK MODE' : 'NORMAL MODE'}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={onToggleWalkMode}
+          aria-pressed={activeMode === 'WALK'}
+          className={`mb-3 inline-flex min-h-14 w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-lg font-extrabold transition ${
+            activeMode === 'WALK'
+              ? 'border-2 border-rose-400 bg-rose-900 text-white hover:bg-rose-800'
+              : 'bg-yellow-400 text-slate-950 hover:bg-yellow-300'
+          }`}
+        >
+          <Footprints className="h-5 w-5 shrink-0" aria-hidden="true" />
+          <span>
+            {activeMode === 'WALK'
+              ? 'Stop Walk Mode (Switch to Normal)'
+              : 'Start Walk Mode'}
+          </span>
+        </button>
+
+        {activeMode === 'WALK' ? (
+          <div className="space-y-2 text-sm">
+            <p className="font-semibold text-yellow-100">
+              {lastWalkAlert
+                ? `Latest alert: ${lastWalkAlert}`
+                : 'Tracking visible obstacles across Left, Centre, and Right regions…'}
+            </p>
+            {walkTracks.length > 0 && (
+              <p className="text-xs text-slate-200">
+                Tracked obstacles ({walkTracks.length}):{' '}
+                {walkTracks
+                  .slice(0, 4)
+                  .map((t) => `${t.label} (${t.region}, ${t.status})`)
+                  .join(' • ')}
+              </p>
+            )}
+            <div className="flex items-start gap-2 rounded-lg border border-amber-400/50 bg-slate-950/80 p-2.5 text-xs text-amber-100">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" aria-hidden="true" />
+              <p>
+                Experimental walking awareness prototype only. Always continue
+                using your white cane, guide dog, or established mobility aids.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <p className="text-sm text-slate-300">
+            Say &ldquo;Start walk mode&rdquo;, &ldquo;Enable walking assistance&rdquo;,
+            or &ldquo;I am going for a walk&rdquo; to activate hands-free obstacle
+            alerts.
+          </p>
+        )}
+      </div>
+
+      {/* Baseline Spoken Obstacle Alerts Toggle (Normal Mode) */}
       <div className="mt-4 rounded-xl border-2 border-slate-700 bg-slate-950/90 p-3.5">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-base font-bold text-white">
-            Baseline Spoken Alerts
+            Normal Mode Spoken Alerts
           </h3>
           <span
             className={`rounded-full border px-2.5 py-0.5 text-xs font-bold uppercase ${

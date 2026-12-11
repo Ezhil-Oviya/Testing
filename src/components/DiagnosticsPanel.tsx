@@ -140,7 +140,35 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({
               </dt>
               <dd className="mt-1 text-sm font-bold text-slate-200">
                 Obj: {diagnostics.objectModelState} / Face:{' '}
-                {diagnostics.faceModelState}
+                {diagnostics.faceModelState} / Recog:{' '}
+                {diagnostics.recognitionModelState}
+              </dd>
+            </div>
+
+            <div className="rounded-xl border border-slate-700 bg-slate-950 p-3">
+              <dt className="text-xs font-bold uppercase text-slate-400">
+                Face Recognition FPS
+              </dt>
+              <dd className="mt-1 font-mono text-xl font-extrabold text-emerald-300">
+                {diagnostics.faceRecognitionFps.toFixed(1)}
+              </dd>
+            </div>
+
+            <div className="rounded-xl border border-slate-700 bg-slate-950 p-3">
+              <dt className="text-xs font-bold uppercase text-slate-400">
+                Avg Recognition Latency
+              </dt>
+              <dd className="mt-1 font-mono text-xl font-extrabold text-emerald-300">
+                {diagnostics.avgRecognitionLatencyMs} ms
+              </dd>
+            </div>
+
+            <div className="rounded-xl border border-slate-700 bg-slate-950 p-3">
+              <dt className="text-xs font-bold uppercase text-slate-400">
+                Recognition Backend
+              </dt>
+              <dd className="mt-1 font-mono text-base font-extrabold uppercase text-sky-300">
+                {diagnostics.recognitionBackend}
               </dd>
             </div>
 
