@@ -29,26 +29,26 @@ export const SceneDescription: React.FC<SceneDescriptionProps> = ({
   return (
     <section
       aria-labelledby="scene-description-heading"
-      className="rounded-2xl border-2 border-yellow-400/70 bg-slate-900 p-4 shadow-lg sm:p-5"
+      className="rounded-2xl border border-[#4B2E24]/30 border-t-4 border-t-[#4B2E24] bg-white p-5 shadow-sm sm:p-6"
     >
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <h2
           id="scene-description-heading"
-          className="text-xl font-bold tracking-tight text-white"
+          className="text-xl font-bold tracking-tight text-[#252322]"
         >
           Scene Description
         </h2>
         {source && (
           <span
-            className={`rounded-full border px-3 py-1 text-xs font-extrabold uppercase tracking-wide ${
+            className={`rounded-full border px-3 py-1 text-xs font-semibold ${
               source === 'gemini'
-                ? 'border-sky-400 bg-sky-950 text-sky-200'
-                : 'border-amber-400 bg-amber-950 text-amber-200'
+                ? 'border-[#4B2E24] bg-[#4B2E24] text-white'
+                : 'border-[#E3DBD0] bg-[#FAF7F2] text-[#4B2E24]'
             }`}
           >
             {source === 'gemini'
               ? `Gemini (${modelName || 'Vision'})`
-              : 'Local Detection Fallback'}
+              : 'Local detection'}
           </span>
         )}
       </div>
@@ -58,27 +58,27 @@ export const SceneDescription: React.FC<SceneDescriptionProps> = ({
         type="button"
         onClick={onDescribeSurroundings}
         disabled={!canDescribe || isProcessing}
-        className="mb-4 inline-flex min-h-16 w-full items-center justify-center gap-3 rounded-2xl bg-yellow-400 px-6 py-4 text-xl font-extrabold text-slate-950 shadow-md hover:bg-yellow-300 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-300"
+        className="mb-4 inline-flex min-h-14 w-full items-center justify-center gap-3 rounded-xl bg-[#4B2E24] px-6 py-3.5 text-lg font-semibold text-white shadow-sm hover:bg-[#5E3B2E] disabled:cursor-not-allowed disabled:bg-[#F2ECE3] disabled:text-[#78716C]"
       >
         <Sparkles
-          className={`h-7 w-7 shrink-0 ${isProcessing ? 'animate-spin' : ''}`}
+          className={`h-6 w-6 shrink-0 ${isProcessing ? 'animate-spin' : ''}`}
           aria-hidden="true"
         />
         <span>
           {isProcessing
-            ? processingStep || 'Analysing Surroundings…'
+            ? processingStep || 'Analysing surroundings…'
             : 'Describe My Surroundings'}
         </span>
       </button>
 
       {isProcessing && (
         <div className="mb-4 space-y-2">
-          <p className="text-base font-semibold text-yellow-200">
+          <p className="text-base font-medium text-[#4B2E24]">
             {processingStep}
           </p>
           <progress
             aria-label="Scene analysis progress"
-            className="h-2.5 w-full overflow-hidden rounded-full accent-yellow-400"
+            className="h-2.5 w-full overflow-hidden rounded-full accent-[#4B2E24]"
           />
         </div>
       )}
@@ -86,9 +86,9 @@ export const SceneDescription: React.FC<SceneDescriptionProps> = ({
       {error && (
         <div
           role="alert"
-          className="mb-4 flex items-start gap-2.5 rounded-xl border-2 border-rose-400 bg-rose-950/90 p-3.5 text-base font-medium text-rose-100"
+          className="mb-4 flex items-start gap-2.5 rounded-xl border border-[#252322] bg-[#362019] p-3.5 text-base font-medium text-white"
         >
-          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-white" aria-hidden="true" />
           <span>{error}</span>
         </div>
       )}
@@ -96,45 +96,45 @@ export const SceneDescription: React.FC<SceneDescriptionProps> = ({
       {warning && (
         <div
           role="status"
-          className="mb-4 flex items-start gap-2.5 rounded-xl border-2 border-amber-400 bg-amber-950/80 p-3.5 text-sm font-medium text-amber-100"
+          className="mb-4 flex items-start gap-2.5 rounded-xl border border-[#4B2E24]/30 bg-[#E9E0D2] p-3.5 text-sm font-medium text-[#252322]"
         >
-          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#4B2E24]" aria-hidden="true" />
           <span>{warning}</span>
         </div>
       )}
 
       {description ? (
-        <div className="rounded-xl border-2 border-slate-600 bg-slate-950 p-4">
-          <p className="text-lg font-medium leading-relaxed text-white">
+        <div className="rounded-xl border border-[#E3DBD0] bg-[#FAF7F2] p-4">
+          <p className="text-lg font-normal leading-relaxed text-[#252322]">
             {description}
           </p>
           <button
             type="button"
             onClick={onSpeakCurrent}
-            className="mt-3 inline-flex min-h-12 items-center gap-2 rounded-xl border-2 border-sky-400 bg-sky-950 px-4 py-2 text-base font-bold text-sky-100 hover:bg-sky-900"
+            className="mt-3 inline-flex min-h-12 items-center gap-2 rounded-xl bg-[#252322] px-4 py-2 text-sm font-semibold text-white hover:bg-[#3A3735]"
           >
-            <Volume2 className="h-5 w-5 shrink-0" aria-hidden="true" />
+            <Volume2 className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>Read Description Aloud</span>
           </button>
         </div>
       ) : (
-        <p className="rounded-xl border border-slate-700 bg-slate-950/70 p-4 text-base text-slate-300">
-          Start your camera and press <strong>Describe My Surroundings</strong> to
-          capture one frame, run local object and face detection, and hear a spoken
-          scene summary.
+        <p className="rounded-xl border border-[#E3DBD0] bg-[#FAF7F2] p-4 text-base leading-relaxed text-[#5C5753]">
+          Start your camera and select <strong className="font-semibold text-[#252322]">Describe My Surroundings</strong> to
+          capture a frame, run local object and face detection, and hear a spoken
+          summary.
         </p>
       )}
 
       {/* Safety Disclaimer */}
-      <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-slate-700 bg-slate-950/80 p-3 text-sm text-slate-300">
+      <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-[#E3DBD0] bg-[#FAF7F2] p-3 text-sm leading-relaxed text-[#5C5753]">
         <ShieldAlert
-          className="mt-0.5 h-5 w-5 shrink-0 text-amber-300"
+          className="mt-0.5 h-5 w-5 shrink-0 text-[#4B2E24]"
           aria-hidden="true"
         />
         <p>
-          <strong>Prototype Safety Notice:</strong> SightMate is an experimental
+          <strong className="font-semibold text-[#252322]">Prototype safety notice:</strong> SightMate is an experimental
           assistive prototype and does not replace a white cane, guide dog, or
-          mobility training. It cannot reliably measure exact distances or confirm
+          mobility training. It cannot measure exact distances or confirm
           that a road or path is safe.
         </p>
       </div>

@@ -1,8 +1,18 @@
-import type { ExecutionBackend, ModelLoadState } from '../types/detection';
+import type {
+  DetectedFace,
+  ExecutionBackend,
+  HorizontalPosition,
+  ModelLoadState,
+} from '../types/detection';
+import type { DecryptedContactFaceProfile } from '../types/contact';
 import type {
   DecryptedPersonProfile,
   FaceRecognitionMatch,
 } from '../types/faceRecognition';
+
+export type MatchableFaceProfile =
+  | DecryptedContactFaceProfile
+  | DecryptedPersonProfile;
 
 export const RECOGNITION_MODEL_VERSION = 'insightface-w600k_mbf-v1';
 export const DEFAULT_RECOGNITION_THRESHOLD = 0.42;
@@ -23,9 +33,36 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   return denom > 0 ? dot / denom : 0;
 }
 
+function getProfileEmbeddings(profile: MatchableFaceProfile): number[][] {
+  if ('centroidEmbedding' in profile) {
+    return [profile.centroidEmbedding, ...profile.sampleEmbeddings];
+  }
+  return profile.embeddings;
+}
+
+function getProfileIdentity(profile: MatchableFaceProfile): {
+  id: string;
+  contactId?: string;
+  name: string;
+  relationship?: string;
+} {
+  if ('contactId' in profile) {
+    return {
+      id: profile.contactId,
+      contactId: profile.contactId,
+      name: profile.fullName,
+      relationship: profile.relationship,
+    };
+  }
+  return {
+    id: profile.id,
+    name: profile.name,
+  };
+}
+
 export function matchFaceEmbedding(
   embedding: number[],
-  profiles: DecryptedPersonProfile[],
+  profiles: MatchableFaceProfile[],
   threshold: number = DEFAULT_RECOGNITION_THRESHOLD
 ): FaceRecognitionMatch {
   if (profiles.length === 0) {
@@ -36,14 +73,14 @@ export function matchFaceEmbedding(
     };
   }
 
-  let bestPerson: DecryptedPersonProfile | null = null;
+  let bestProfile: MatchableFaceProfile | null = null;
   let bestSimilarity = -1;
 
   for (const profile of profiles) {
-    if (profile.embeddings.length === 0) continue;
-    // Compare against all registered samples for robustness across slight pose shifts.
+    const vectors = getProfileEmbeddings(profile);
+    if (vectors.length === 0) continue;
     let personBest = -1;
-    for (const storedVec of profile.embeddings) {
+    for (const storedVec of vectors) {
       const sim = cosineSimilarity(embedding, storedVec);
       if (sim > personBest) {
         personBest = sim;
@@ -51,15 +88,18 @@ export function matchFaceEmbedding(
     }
     if (personBest > bestSimilarity) {
       bestSimilarity = personBest;
-      bestPerson = profile;
+      bestProfile = profile;
     }
   }
 
-  if (bestPerson && bestSimilarity >= threshold) {
+  if (bestProfile && bestSimilarity >= threshold) {
+    const identity = getProfileIdentity(bestProfile);
     return {
       status: 'recognized',
-      personId: bestPerson.id,
-      name: bestPerson.name,
+      personId: identity.id,
+      contactId: identity.contactId,
+      name: identity.name,
+      relationship: identity.relationship,
       similarity: bestSimilarity,
       threshold,
     };
@@ -241,6 +281,24 @@ export class FaceRecognitionWorkerClient {
   }
 }
 
+function formatPersonPhrase(name: string, relationship?: string): string {
+  const rel = relationship?.trim();
+  if (!rel) return name;
+  const cleanRel = rel.replace(/^my\s+/i, '');
+  return `your ${cleanRel} ${name}`;
+}
+
+function formatSpatialPhrase(position: HorizontalPosition): string {
+  switch (position) {
+    case 'on the left':
+      return 'to your left';
+    case 'on the right':
+      return 'to your right';
+    default:
+      return 'in front of you';
+  }
+}
+
 /**
  * Requires consistent observations across frames before speaking an identity
  * and enforces per-person cooldowns to prevent unstable or repetitive announcements.
@@ -256,15 +314,16 @@ export class FaceIdentityAnnouncer {
 
   evaluate(
     match: FaceRecognitionMatch,
-    now: number = Date.now()
+    now: number = Date.now(),
+    position: HorizontalPosition = 'near the centre'
   ): { shouldSpeak: boolean; message: string | null } {
-    if (match.status === 'recognized' && match.personId && match.name) {
-      const key = `person:${match.personId}`;
+    if (match.status === 'recognized' && (match.contactId || match.personId) && match.name) {
+      const id = match.contactId ?? match.personId!;
+      const key = `person:${id}`;
       const streak = (this.observationStreak.get(key) ?? 0) + 1;
       this.observationStreak.set(key, streak);
-
-      // Clear uncertain streak once recognized.
       this.observationStreak.delete('uncertain');
+      this.observationStreak.delete('unknown');
 
       const highConfidence = match.similarity >= match.threshold + 0.08;
       if (streak < 2 && !highConfidence) {
@@ -277,35 +336,139 @@ export class FaceIdentityAnnouncer {
       }
 
       this.lastAnnouncedAt.set(key, now);
+      const subject = formatPersonPhrase(match.name, match.relationship);
+      const capitalized = subject.charAt(0).toUpperCase() + subject.slice(1);
       return {
         shouldSpeak: true,
-        message: `${match.name} is in front of you.`,
+        message: `${capitalized} is standing ${formatSpatialPhrase(position)}.`,
       };
     }
 
-    if (match.status === 'uncertain') {
-      const streak = (this.observationStreak.get('uncertain') ?? 0) + 1;
-      this.observationStreak.set('uncertain', streak);
+    if (match.status === 'uncertain' || match.status === 'unknown') {
+      const key = match.status === 'uncertain' ? 'uncertain' : 'unknown';
+      const streak = (this.observationStreak.get(key) ?? 0) + 1;
+      this.observationStreak.set(key, streak);
       if (streak < 2) {
         return { shouldSpeak: false, message: null };
       }
-      const lastAt = this.lastAnnouncedAt.get('uncertain') ?? 0;
+      const lastAt = this.lastAnnouncedAt.get(key) ?? 0;
       if (now - lastAt < 12000) {
         return { shouldSpeak: false, message: null };
       }
-      this.lastAnnouncedAt.set('uncertain', now);
+      this.lastAnnouncedAt.set(key, now);
       return {
         shouldSpeak: true,
-        message: 'I can see someone, but I cannot identify them confidently.',
+        message: `There is a person standing ${formatSpatialPhrase(position)}.`,
       };
     }
 
-    // Unregistered person: never guess a name, reset positive streaks.
-    for (const key of Array.from(this.observationStreak.keys())) {
-      if (key.startsWith('person:')) {
-        this.observationStreak.delete(key);
+    return { shouldSpeak: false, message: null };
+  }
+
+  /**
+   * Evaluates all recognized & unknown faces in a multi-face frame simultaneously.
+   */
+  evaluateScene(
+    faces: DetectedFace[],
+    threshold: number,
+    now: number = Date.now()
+  ): { shouldSpeak: boolean; message: string | null } {
+    if (faces.length === 0) {
+      return { shouldSpeak: false, message: null };
+    }
+
+    const recognizedVisible = faces.filter(
+      (f) => f.matchStatus === 'recognized' && f.matchedName
+    );
+    const seenIds = new Set<string>();
+    const readyFamiliar: DetectedFace[] = [];
+
+    for (const face of recognizedVisible) {
+      const id = face.contactId ?? face.matchedName!;
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+
+      const key = `person:${id}`;
+      const streak = (this.observationStreak.get(key) ?? 0) + 1;
+      this.observationStreak.set(key, streak);
+
+      const highConfidence = (face.similarity ?? 0) >= threshold + 0.08;
+      const lastAt = this.lastAnnouncedAt.get(key) ?? 0;
+      if ((streak >= 2 || highConfidence) && now - lastAt >= 15000) {
+        readyFamiliar.push(face);
       }
     }
+
+    // Clear streaks for familiar contacts no longer visible in frame.
+    for (const key of Array.from(this.observationStreak.keys())) {
+      if (key.startsWith('person:')) {
+        const id = key.slice('person:'.length);
+        if (!seenIds.has(id)) {
+          this.observationStreak.delete(key);
+        }
+      }
+    }
+
+    if (readyFamiliar.length === 1) {
+      const target = readyFamiliar[0];
+      const key = `person:${target.contactId ?? target.matchedName!}`;
+      this.lastAnnouncedAt.set(key, now);
+      this.observationStreak.delete('unknown');
+      const subject = formatPersonPhrase(target.matchedName!, target.relationship);
+      const capitalized = subject.charAt(0).toUpperCase() + subject.slice(1);
+      return {
+        shouldSpeak: true,
+        message: `${capitalized} is standing ${formatSpatialPhrase(target.position)}.`,
+      };
+    }
+
+    if (readyFamiliar.length > 1) {
+      for (const target of readyFamiliar) {
+        this.lastAnnouncedAt.set(
+          `person:${target.contactId ?? target.matchedName!}`,
+          now
+        );
+      }
+      this.observationStreak.delete('unknown');
+      const names = readyFamiliar.map((f) =>
+        formatPersonPhrase(f.matchedName!, f.relationship)
+      );
+      const joined =
+        names.length === 2
+          ? `${names[0]} and ${names[1]}`
+          : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+      const capitalized = joined.charAt(0).toUpperCase() + joined.slice(1);
+      return {
+        shouldSpeak: true,
+        message: `${capitalized} are nearby.`,
+      };
+    }
+
+    // Announce unknown/unidentified people only when no familiar person is visible in frame.
+    if (recognizedVisible.length === 0) {
+      const unknownFaces = faces.filter(
+        (f) => f.matchStatus === 'unknown' || f.matchStatus === 'uncertain' || !f.matchStatus
+      );
+      if (unknownFaces.length > 0) {
+        const streak = (this.observationStreak.get('unknown') ?? 0) + 1;
+        this.observationStreak.set('unknown', streak);
+        const lastAt = this.lastAnnouncedAt.get('unknown') ?? 0;
+        if (streak >= 2 && now - lastAt >= 12000) {
+          this.lastAnnouncedAt.set('unknown', now);
+          if (unknownFaces.length === 1) {
+            return {
+              shouldSpeak: true,
+              message: `There is a person standing ${formatSpatialPhrase(unknownFaces[0].position)}.`,
+            };
+          }
+          return {
+            shouldSpeak: true,
+            message: `There are ${unknownFaces.length} people standing nearby.`,
+          };
+        }
+      }
+    }
+
     return { shouldSpeak: false, message: null };
   }
 }

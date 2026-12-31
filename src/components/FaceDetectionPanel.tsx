@@ -20,26 +20,26 @@ export const FaceDetectionPanel: React.FC<FaceDetectionPanelProps> = ({
   return (
     <section
       aria-labelledby="face-detection-heading"
-      className="rounded-2xl border-2 border-slate-600 bg-slate-900 p-4 shadow-lg sm:p-5"
+      className="rounded-2xl border border-[#E3DBD0] bg-white p-5 shadow-sm sm:p-6"
     >
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <h2
           id="face-detection-heading"
-          className="inline-flex items-center gap-2 text-xl font-bold text-white"
+          className="inline-flex items-center gap-2 text-xl font-bold text-[#252322]"
         >
-          <Users className="h-5 w-5 text-yellow-400" aria-hidden="true" />
+          <Users className="h-5 w-5 text-[#4B2E24]" aria-hidden="true" />
           <span>Face Detection (MediaPipe)</span>
         </h2>
 
         <span
-          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold uppercase ${
+          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold ${
             modelState === 'ready'
-              ? 'border-emerald-400 bg-emerald-950 text-emerald-200'
+              ? 'border-[#4B2E24] bg-[#4B2E24] text-white'
               : modelState === 'loading'
-              ? 'border-amber-400 bg-amber-950 text-amber-200'
+              ? 'border-[#4B2E24]/40 bg-[#E9E0D2] text-[#252322]'
               : modelState === 'error'
-              ? 'border-rose-400 bg-rose-950 text-rose-200'
-              : 'border-slate-500 bg-slate-800 text-slate-300'
+              ? 'border-[#252322] bg-[#362019] text-white'
+              : 'border-[#E3DBD0] bg-[#FAF7F2] text-[#5C5753]'
           }`}
         >
           {modelState === 'loading' && (
@@ -47,12 +47,12 @@ export const FaceDetectionPanel: React.FC<FaceDetectionPanelProps> = ({
           )}
           <span>
             {modelState === 'ready'
-              ? 'Model Ready'
+              ? 'Model ready'
               : modelState === 'loading'
-              ? 'Loading Model…'
+              ? 'Loading model…'
               : modelState === 'error'
-              ? 'Model Error'
-              : 'On-Device'}
+              ? 'Model error'
+              : 'On-device'}
           </span>
         </span>
       </div>
@@ -60,24 +60,24 @@ export const FaceDetectionPanel: React.FC<FaceDetectionPanelProps> = ({
       {modelError && (
         <p
           role="alert"
-          className="mb-3 rounded-xl border border-rose-400 bg-rose-950/80 p-3 text-sm text-rose-100"
+          className="mb-3 rounded-xl border border-[#252322] bg-[#362019] p-3 text-sm text-white"
         >
           {modelError}
         </p>
       )}
 
       {!hasAnalysedFrame ? (
-        <p className="text-base text-slate-300">
+        <p className="text-base leading-relaxed text-[#5C5753]">
           Detects visible faces locally using MediaPipe Face Detector without
           recognising identities or storing facial images.
         </p>
       ) : (
         <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-700 bg-slate-950 p-3">
-            <span className="text-base font-medium text-slate-100">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E3DBD0] bg-[#FAF7F2] p-3">
+            <span className="text-base font-medium text-[#252322]">
               {summaryText}
             </span>
-            <span className="rounded-lg bg-yellow-400 px-3 py-1 text-sm font-extrabold text-slate-950">
+            <span className="rounded-lg bg-[#4B2E24] px-3 py-1 text-sm font-semibold text-white">
               {faces.length} {faces.length === 1 ? 'Face' : 'Faces'}
             </span>
           </div>
@@ -87,24 +87,24 @@ export const FaceDetectionPanel: React.FC<FaceDetectionPanelProps> = ({
               {faces.map((face, index) => (
                 <li
                   key={face.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-base"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E3DBD0] bg-[#FAF7F2] px-3.5 py-2.5 text-base"
                 >
                   <div>
-                    <span className="font-bold text-white">
+                    <span className="font-semibold text-[#252322]">
                       {face.matchStatus === 'recognized' && face.matchedName
                         ? face.matchedName
                         : `Face ${index + 1}`}
                     </span>
-                    <span className="ml-2 text-sm text-slate-300">
+                    <span className="ml-2 text-sm text-[#5C5753]">
                       ({face.position})
                     </span>
                     {face.matchStatus === 'uncertain' && (
-                      <span className="ml-2 rounded bg-amber-950 px-2 py-0.5 text-xs font-bold text-amber-200">
+                      <span className="ml-2 rounded border border-[#E3DBD0] bg-white px-2 py-0.5 text-xs font-medium text-[#4B2E24]">
                         Uncertain match
                       </span>
                     )}
                   </div>
-                  <span className="font-mono text-base font-extrabold text-yellow-300">
+                  <span className="tabular-nums text-base font-bold text-[#4B2E24]">
                     {face.score !== null
                       ? `${Math.round(face.score * 100)}%`
                       : 'Detected'}
@@ -114,7 +114,7 @@ export const FaceDetectionPanel: React.FC<FaceDetectionPanelProps> = ({
             </ul>
           )}
 
-          <p className="text-xs text-slate-400">
+          <p className="text-xs leading-relaxed text-[#5C5753]">
             Privacy notice: Face detection and optional familiar-person matching
             run strictly locally in your browser. No raw facial images are saved or
             uploaded to the cloud.

@@ -32,34 +32,34 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
   return (
     <section
       aria-labelledby="audio-controls-heading"
-      className="rounded-2xl border-2 border-slate-600 bg-slate-900 p-4 shadow-lg sm:p-5"
+      className="rounded-2xl border border-[#E3DBD0] bg-white p-5 shadow-sm sm:p-6"
     >
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <h2
           id="audio-controls-heading"
-          className="inline-flex items-center gap-2 text-xl font-bold text-white"
+          className="inline-flex items-center gap-2 text-xl font-bold text-[#252322]"
         >
-          <Volume2 className="h-5 w-5 text-emerald-400" aria-hidden="true" />
+          <Volume2 className="h-5 w-5 text-[#4B2E24]" aria-hidden="true" />
           <span>Audio &amp; Speech Output</span>
         </h2>
 
         <span
-          className={`rounded-full border px-3 py-1 text-xs font-bold uppercase ${
+          className={`rounded-full border px-3 py-1 text-xs font-semibold ${
             isSpeaking
-              ? 'border-emerald-400 bg-emerald-950 text-emerald-200'
-              : 'border-slate-500 bg-slate-800 text-slate-200'
+              ? 'border-[#4B2E24] bg-[#4B2E24] text-white'
+              : 'border-[#E3DBD0] bg-[#FAF7F2] text-[#5C5753]'
           }`}
           role="status"
           aria-live="polite"
         >
-          {isSpeaking ? 'Speaking…' : supported ? 'Audio Ready' : 'TTS Unsupported'}
+          {isSpeaking ? 'Speaking…' : supported ? 'Audio ready' : 'TTS unsupported'}
         </span>
       </div>
 
       {ttsError && (
         <p
           role="alert"
-          className="mb-3 rounded-xl border border-rose-400 bg-rose-950/90 p-3 text-sm text-rose-100"
+          className="mb-3 rounded-xl border border-[#252322] bg-[#362019] p-3 text-sm text-white"
         >
           {ttsError}
         </p>
@@ -71,9 +71,9 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
           type="button"
           onClick={onSpeakResponse}
           disabled={!supported || !hasCurrentResponse}
-          className="inline-flex min-h-14 items-center justify-center gap-2 rounded-xl bg-emerald-400 px-4 py-3 text-base font-extrabold text-slate-950 hover:bg-emerald-300 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400"
+          className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl bg-[#4B2E24] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#5E3B2E] disabled:cursor-not-allowed disabled:bg-[#F2ECE3] disabled:text-[#78716C]"
         >
-          <Volume2 className="h-5 w-5 shrink-0" aria-hidden="true" />
+          <Volume2 className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>Speak Response</span>
         </button>
 
@@ -81,9 +81,9 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
           type="button"
           onClick={onStopSpeech}
           disabled={!supported || !isSpeaking}
-          className="inline-flex min-h-14 items-center justify-center gap-2 rounded-xl border-2 border-rose-400 bg-rose-900 px-4 py-3 text-base font-extrabold text-white hover:bg-rose-800 disabled:cursor-not-allowed disabled:border-slate-600 disabled:bg-slate-800 disabled:text-slate-400"
+          className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl border border-[#252322] bg-[#362019] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#4B2E24] disabled:cursor-not-allowed disabled:border-[#E3DBD0] disabled:bg-[#F2ECE3] disabled:text-[#78716C]"
         >
-          <Square className="h-5 w-5 shrink-0" aria-hidden="true" />
+          <Square className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>Stop Speech</span>
         </button>
 
@@ -91,9 +91,9 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
           type="button"
           onClick={onReplayLast}
           disabled={!supported || !hasLastResponse}
-          className="inline-flex min-h-14 items-center justify-center gap-2 rounded-xl border-2 border-slate-400 bg-slate-800 px-4 py-3 text-base font-bold text-white hover:border-yellow-400 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl border border-[#D8CFC4] bg-[#FAF7F2] px-4 py-2.5 text-sm font-semibold text-[#252322] hover:border-[#4B2E24] disabled:cursor-not-allowed disabled:opacity-50"
         >
-          <RotateCcw className="h-5 w-5 shrink-0" aria-hidden="true" />
+          <RotateCcw className="h-4 w-4 shrink-0 text-[#4B2E24]" aria-hidden="true" />
           <span>Replay Last</span>
         </button>
       </div>
@@ -101,29 +101,29 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
       {/* Auto-Speak Checkbox */}
       <label
         htmlFor="auto-speak-toggle"
-        className="mb-4 flex min-h-12 cursor-pointer items-center gap-3 rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-base font-semibold text-white"
+        className="mb-4 flex min-h-12 cursor-pointer items-center gap-3 rounded-xl border border-[#E3DBD0] bg-[#FAF7F2] px-4 py-3 text-base font-medium text-[#252322]"
       >
         <input
           id="auto-speak-toggle"
           type="checkbox"
           checked={settings.autoSpeak}
           onChange={(e) => onUpdateSettings({ autoSpeak: e.target.checked })}
-          className="h-6 w-6 accent-yellow-400"
+          className="h-5 w-5 accent-[#4B2E24]"
         />
         <span>Automatically speak scene descriptions and answers</span>
       </label>
 
       {/* Rate, Pitch, Volume & Voice Controls */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <div className="rounded-xl border border-slate-700 bg-slate-950 p-3.5">
+        <div className="rounded-xl border border-[#E3DBD0] bg-[#FAF7F2] p-3.5">
           <div className="mb-1 flex items-center justify-between">
             <label
               htmlFor="speech-rate"
-              className="text-base font-bold text-slate-100"
+              className="text-sm font-semibold text-[#252322]"
             >
-              Speech Speed
+              Speech speed
             </label>
-            <span className="font-mono text-sm font-bold text-yellow-300">
+            <span className="tabular-nums text-sm font-semibold text-[#4B2E24]">
               {settings.rate.toFixed(1)}×
             </span>
           </div>
@@ -137,19 +137,19 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
             onChange={(e) =>
               onUpdateSettings({ rate: parseFloat(e.target.value) })
             }
-            className="h-8 w-full accent-yellow-400"
+            className="h-8 w-full accent-[#4B2E24]"
           />
         </div>
 
-        <div className="rounded-xl border border-slate-700 bg-slate-950 p-3.5">
+        <div className="rounded-xl border border-[#E3DBD0] bg-[#FAF7F2] p-3.5">
           <div className="mb-1 flex items-center justify-between">
             <label
               htmlFor="speech-pitch"
-              className="text-base font-bold text-slate-100"
+              className="text-sm font-semibold text-[#252322]"
             >
-              Speech Pitch
+              Speech pitch
             </label>
-            <span className="font-mono text-sm font-bold text-yellow-300">
+            <span className="tabular-nums text-sm font-semibold text-[#4B2E24]">
               {settings.pitch.toFixed(1)}
             </span>
           </div>
@@ -163,19 +163,19 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
             onChange={(e) =>
               onUpdateSettings({ pitch: parseFloat(e.target.value) })
             }
-            className="h-8 w-full accent-yellow-400"
+            className="h-8 w-full accent-[#4B2E24]"
           />
         </div>
 
-        <div className="rounded-xl border border-slate-700 bg-slate-950 p-3.5">
+        <div className="rounded-xl border border-[#E3DBD0] bg-[#FAF7F2] p-3.5">
           <div className="mb-1 flex items-center justify-between">
             <label
               htmlFor="speech-volume"
-              className="text-base font-bold text-slate-100"
+              className="text-sm font-semibold text-[#252322]"
             >
               Volume
             </label>
-            <span className="font-mono text-sm font-bold text-yellow-300">
+            <span className="tabular-nums text-sm font-semibold text-[#4B2E24]">
               {Math.round(settings.volume * 100)}%
             </span>
           </div>
@@ -189,16 +189,16 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
             onChange={(e) =>
               onUpdateSettings({ volume: parseFloat(e.target.value) })
             }
-            className="h-8 w-full accent-yellow-400"
+            className="h-8 w-full accent-[#4B2E24]"
           />
         </div>
 
-        <div className="rounded-xl border border-slate-700 bg-slate-950 p-3.5">
+        <div className="rounded-xl border border-[#E3DBD0] bg-[#FAF7F2] p-3.5">
           <label
             htmlFor="speech-voice"
-            className="mb-1.5 block text-base font-bold text-slate-100"
+            className="mb-1.5 block text-sm font-semibold text-[#252322]"
           >
-            English Voice
+            English voice
           </label>
           <select
             id="speech-voice"
@@ -207,7 +207,7 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
               onUpdateSettings({ voiceURI: e.target.value || null })
             }
             disabled={voices.length === 0}
-            className="w-full rounded-lg border-2 border-slate-600 bg-slate-900 px-3 py-2.5 text-base text-white"
+            className="w-full rounded-lg border border-[#D8CFC4] bg-white px-3 py-2 text-sm font-medium text-[#252322]"
           >
             <option value="">System Default English Voice</option>
             {voices.map((voice) => (
@@ -219,8 +219,8 @@ export const AudioControls: React.FC<AudioControlsProps> = ({
         </div>
       </div>
 
-      <div className="mt-3 flex items-start gap-2 text-xs text-slate-300">
-        <Headphones className="mt-0.5 h-4 w-4 shrink-0 text-sky-300" aria-hidden="true" />
+      <div className="mt-3 flex items-start gap-2 text-xs leading-relaxed text-[#5C5753]">
+        <Headphones className="mt-0.5 h-4 w-4 shrink-0 text-[#4B2E24]" aria-hidden="true" />
         <p>
           Audio plays through your device&apos;s active output (phone speaker or
           Bluetooth headphones paired in Android Settings).

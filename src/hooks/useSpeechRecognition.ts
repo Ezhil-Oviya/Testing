@@ -1,26 +1,58 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  AssistantState,
+  WakeWordEngineMode,
+  WakeWordMetrics,
+} from '../types/calling';
+import type { AudioSettings } from '../types/conversation';
 import {
   isSpeechRecognitionSupported,
   speechRecognitionService,
 } from '../services/speechRecognitionService';
 import { textToSpeechService } from '../services/textToSpeechService';
-import type { AudioSettings } from '../types/conversation';
+import {
+  KuralWakeWordEngine,
+  recordKuralCalibrationSample,
+} from '../services/wakeWordEngine';
+import {
+  clearKuralTemplates,
+  listKuralTemplates,
+  saveKuralTemplate,
+} from '../services/wakeWordTemplateStore';
 import { playMicBeep } from '../utils/audioCue';
 
+const INITIAL_WAKE_METRICS: WakeWordMetrics = {
+  engineActive: 'off',
+  vadSpeechActive: false,
+  noiseFloorDb: -52,
+  snrDb: 0,
+  calibratedTemplateCount: 0,
+  lastDetectionLatencyMs: null,
+  lastDetectionSource: null,
+  lastConfidence: null,
+  detectionsCount: 0,
+  falseWakeRejectsCount: 0,
+};
+
 export interface UseSpeechRecognitionOptions {
+  userId?: string | null;
   audioSettings: AudioSettings;
   pauseWakeWord?: boolean;
   onFinalTranscript?: (transcript: string) => void;
   onStatusAnnouncement?: (text: string, speakAloud?: boolean) => void;
 }
 
-export function useSpeechRecognition(
-  options: UseSpeechRecognitionOptions
-) {
+export function useSpeechRecognition(options: UseSpeechRecognitionOptions) {
   const [isPreparing, setIsPreparing] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [wakeWordEnabled, setWakeWordEnabled] = useState(false);
   const [isWakeWordListening, setIsWakeWordListening] = useState(false);
+  const [wakeWordMode, setWakeWordMode] = useState<WakeWordEngineMode>('hybrid');
+  const [wakeMetrics, setWakeMetrics] =
+    useState<WakeWordMetrics>(INITIAL_WAKE_METRICS);
+  const [calibratingKws, setCalibratingKws] = useState(false);
+  const [assistantState, setAssistantState] = useState<AssistantState>('IDLE');
+
   const [transcript, setTranscript] = useState('');
   const [error, setError] = useState<string | null>(null);
   const supported = isSpeechRecognitionSupported();
@@ -28,8 +60,11 @@ export function useSpeechRecognition(
   const startSeqRef = useRef(0);
   const beepAbortRef = useRef<AbortController | null>(null);
   const wakeResumeTimerRef = useRef<number | null>(null);
+  const wakeEngineRef = useRef<KuralWakeWordEngine | null>(null);
   const optionsRef = useRef(options);
   optionsRef.current = options;
+
+  const templateOwnerId = options.userId ?? 'default';
 
   const abortPendingBeep = useCallback(() => {
     if (beepAbortRef.current) {
@@ -50,9 +85,9 @@ export function useSpeechRecognition(
             return;
           }
           setIsListening(true);
-          // Do not speak aloud here so TTS never overlaps with microphone recording.
+          setAssistantState('LISTENING');
           optionsRef.current.onStatusAnnouncement?.(
-            'Listening for your question.',
+            'Listening for your command.',
             false
           );
         },
@@ -61,17 +96,24 @@ export function useSpeechRecognition(
         },
         onFinalResult: (finalText) => {
           setTranscript(finalText);
+          setAssistantState('PROCESSING');
           optionsRef.current.onFinalTranscript?.(finalText);
         },
         onError: (code, message) => {
           if (code !== 'aborted') {
             setError(message);
+            setAssistantState('ERROR');
             optionsRef.current.onStatusAnnouncement?.(message, true);
+          } else {
+            setAssistantState('IDLE');
           }
           setIsListening(false);
         },
         onEnd: () => {
           setIsListening(false);
+          setAssistantState((prev) =>
+            prev === 'LISTENING' ? 'IDLE' : prev
+          );
         },
       });
     } catch (err) {
@@ -81,6 +123,7 @@ export function useSpeechRecognition(
           : 'Could not start microphone recording. Please try again.';
       setError(msg);
       setIsListening(false);
+      setAssistantState('ERROR');
       optionsRef.current.onStatusAnnouncement?.(msg, true);
     }
   }, []);
@@ -90,12 +133,13 @@ export function useSpeechRecognition(
       const msg =
         'Voice input is not supported in this browser. Please type your question below.';
       setError(msg);
+      setAssistantState('ERROR');
       optionsRef.current.onStatusAnnouncement?.(msg, true);
       return;
     }
 
     abortPendingBeep();
-    speechRecognitionService.stopWakeWordListener();
+    wakeEngineRef.current?.stop();
     setIsWakeWordListening(false);
     speechRecognitionService.abort();
     textToSpeechService.stop();
@@ -108,6 +152,7 @@ export function useSpeechRecognition(
     setTranscript('');
     setIsListening(false);
     setIsPreparing(true);
+    setAssistantState('WAKE_DETECTED');
 
     const beepVolume = Math.max(
       0.08,
@@ -123,6 +168,7 @@ export function useSpeechRecognition(
       }
       if (startSeqRef.current !== seq) {
         setIsPreparing(false);
+        setAssistantState('IDLE');
         return;
       }
       beginRecognition(seq);
@@ -135,10 +181,31 @@ export function useSpeechRecognition(
     speechRecognitionService.stop();
     setIsPreparing(false);
     setIsListening(false);
+    setAssistantState('IDLE');
   }, [abortPendingBeep]);
 
+  // Load saved offline acoustic templates for current user.
+  useEffect(() => {
+    let active = true;
+    void listKuralTemplates(templateOwnerId)
+      .then((list) => {
+        if (!active) return;
+        wakeEngineRef.current?.setTemplates(list);
+        setWakeMetrics((prev) => ({
+          ...prev,
+          calibratedTemplateCount: list.length,
+        }));
+      })
+      .catch(() => {
+        // Ignore IndexedDB unavailable in restricted environments.
+      });
+    return () => {
+      active = false;
+    };
+  }, [templateOwnerId]);
+
   const toggleWakeWord = useCallback(() => {
-    if (!supported) {
+    if (!supported && wakeMetrics.calibratedTemplateCount === 0 && wakeWordMode !== 'acoustic-offline') {
       const msg =
         'Voice input is not supported in this browser. Please type your question below.';
       setError(msg);
@@ -150,52 +217,105 @@ export function useSpeechRecognition(
     setWakeWordEnabled((prev) => {
       const next = !prev;
       if (!next) {
-        speechRecognitionService.stopWakeWordListener();
+        wakeEngineRef.current?.stop();
         setIsWakeWordListening(false);
+        setAssistantState('IDLE');
       } else {
         optionsRef.current.onStatusAnnouncement?.(
-          'Wake word listening enabled. Say kural to activate the microphone.',
+          'Wake word listening enabled. Say Kural to activate the microphone.',
           false
         );
       }
       return next;
     });
-  }, [supported]);
+  }, [supported, wakeMetrics.calibratedTemplateCount, wakeWordMode]);
 
+  const recordKuralCalibration = useCallback(async () => {
+    setError(null);
+    setCalibratingKws(true);
+    wakeEngineRef.current?.stop();
+    setIsWakeWordListening(false);
+    speechRecognitionService.abort();
+    textToSpeechService.stop();
+
+    try {
+      await playMicBeep({ volume: 0.22 });
+      const tpl = await recordKuralCalibrationSample(templateOwnerId);
+      await saveKuralTemplate(tpl);
+      const updated = await listKuralTemplates(templateOwnerId);
+      wakeEngineRef.current?.setTemplates(updated);
+      setWakeMetrics((prev) => ({
+        ...prev,
+        calibratedTemplateCount: updated.length,
+      }));
+      optionsRef.current.onStatusAnnouncement?.(
+        `Saved Kural voice calibration sample ${updated.length}.`,
+        true
+      );
+      return updated.length;
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Failed to record Kural calibration sample.';
+      setError(msg);
+      optionsRef.current.onStatusAnnouncement?.(msg, true);
+      return null;
+    } finally {
+      setCalibratingKws(false);
+    }
+  }, [templateOwnerId]);
+
+  const clearKuralCalibration = useCallback(async () => {
+    await clearKuralTemplates(templateOwnerId);
+    wakeEngineRef.current?.setTemplates([]);
+    setWakeMetrics((prev) => ({ ...prev, calibratedTemplateCount: 0 }));
+    optionsRef.current.onStatusAnnouncement?.(
+      'Cleared saved Kural acoustic calibration samples.',
+      false
+    );
+  }, [templateOwnerId]);
+
+  // Manage dedicated Kural wake-word engine lifecycle cleanly without mic conflicts.
   useEffect(() => {
     if (wakeResumeTimerRef.current !== null) {
       window.clearTimeout(wakeResumeTimerRef.current);
       wakeResumeTimerRef.current = null;
     }
 
+    const canListenAcousticOffline =
+      wakeWordMode === 'acoustic-offline' &&
+      wakeMetrics.calibratedTemplateCount > 0;
     const shouldPause =
-      !supported ||
+      (!supported && !canListenAcousticOffline) ||
       !wakeWordEnabled ||
       isPreparing ||
       isListening ||
+      calibratingKws ||
       Boolean(options.pauseWakeWord);
 
     if (shouldPause) {
-      speechRecognitionService.stopWakeWordListener();
+      wakeEngineRef.current?.stop();
       setIsWakeWordListening(false);
       return;
     }
 
-    // Small settle delay ensures recent TTS or mic stop finishes before resuming wake-word capture.
-    wakeResumeTimerRef.current = window.setTimeout(() => {
-      wakeResumeTimerRef.current = null;
-      speechRecognitionService.startWakeWordListener({
-        onListeningChange: (listening) => {
-          setIsWakeWordListening(listening);
+    if (!wakeEngineRef.current) {
+      wakeEngineRef.current = new KuralWakeWordEngine({
+        onMetricsUpdate: (m) => {
+          setWakeMetrics(m);
+          setIsWakeWordListening(m.engineActive !== 'off');
         },
-        onWakeWord: (trailingCommand) => {
+        onWakeDetected: ({ source, trailingCommand }) => {
           setIsWakeWordListening(false);
+          setAssistantState('WAKE_DETECTED');
+
           if (!trailingCommand) {
             startListening();
             return;
           }
 
-          // User spoke "kural <command>" in a single breath: play confirmation beep, then run command.
+          // Inline command like "Kural, call Rahul": play activation beep, then dispatch intent.
           abortPendingBeep();
           textToSpeechService.stop();
           const seq = ++startSeqRef.current;
@@ -219,7 +339,13 @@ export function useSpeechRecognition(
               beepAbortRef.current = null;
             }
             setIsPreparing(false);
-            if (startSeqRef.current !== seq) return;
+            if (startSeqRef.current !== seq) {
+              setAssistantState('IDLE');
+              return;
+            }
+            setAssistantState(
+              source === 'acoustic-dtw' ? 'LISTENING' : 'PROCESSING'
+            );
             optionsRef.current.onFinalTranscript?.(trailingCommand);
           });
         },
@@ -227,10 +353,29 @@ export function useSpeechRecognition(
           setWakeWordEnabled(false);
           setIsWakeWordListening(false);
           setError(message);
+          setAssistantState('ERROR');
           optionsRef.current.onStatusAnnouncement?.(message, true);
         },
       });
-    }, 300);
+    }
+
+    wakeEngineRef.current.setMode(wakeWordMode);
+
+    wakeResumeTimerRef.current = window.setTimeout(() => {
+      wakeResumeTimerRef.current = null;
+      void wakeEngineRef.current?.start().then(() => {
+        setIsWakeWordListening(true);
+      }).catch((err) => {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Could not start Kural wake-word listener.';
+        setWakeWordEnabled(false);
+        setIsWakeWordListening(false);
+        setError(msg);
+        setAssistantState('ERROR');
+      });
+    }, 280);
 
     return () => {
       if (wakeResumeTimerRef.current !== null) {
@@ -240,19 +385,22 @@ export function useSpeechRecognition(
     };
   }, [
     abortPendingBeep,
+    calibratingKws,
     isListening,
     isPreparing,
     options.pauseWakeWord,
     startListening,
     supported,
+    wakeMetrics.calibratedTemplateCount,
     wakeWordEnabled,
+    wakeWordMode,
   ]);
 
   useEffect(() => {
     return () => {
       startSeqRef.current += 1;
       abortPendingBeep();
-      speechRecognitionService.stopWakeWordListener();
+      wakeEngineRef.current?.stop();
       speechRecognitionService.abort();
     };
   }, [abortPendingBeep]);
@@ -263,8 +411,16 @@ export function useSpeechRecognition(
     isListening,
     wakeWordEnabled,
     isWakeWordListening,
+    wakeWordMode,
+    setWakeWordMode,
+    wakeMetrics,
+    calibratingKws,
+    assistantState,
+    setAssistantState,
     toggleWakeWord,
     setWakeWordEnabled,
+    recordKuralCalibration,
+    clearKuralCalibration,
     transcript,
     setTranscript,
     error,

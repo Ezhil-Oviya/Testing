@@ -3,8 +3,17 @@
   "functions": {
     "api/describe.ts": {
       "maxDuration": 30
+    },
+    "api/health.ts": {
+      "maxDuration": 15
     }
   },
+  "rewrites": [
+    {
+      "source": "/((?!api/|assets/|mediapipe/|tfjs-wasm/|ort-wasm/|audio/|icons/|sw\\.js|workbox-.*\\.js|registerSW\\.js|manifest\\.webmanifest).*)",
+      "destination": "/index.html"
+    }
+  ],
   "headers": [
     {
       "source": "/manifest.webmanifest",

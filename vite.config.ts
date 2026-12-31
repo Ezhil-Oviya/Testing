@@ -12,70 +12,89 @@ function devDescribeApiPlugin(mode: string): Plugin {
     apply: 'serve',
     configureServer(server) {
       const env = loadEnv(mode, process.cwd(), '');
-      if (env.GEMINI_API_KEY && !process.env.GEMINI_API_KEY) {
-        process.env.GEMINI_API_KEY = env.GEMINI_API_KEY;
-      }
-      if (env.GEMINI_MODEL && !process.env.GEMINI_MODEL) {
-        process.env.GEMINI_MODEL = env.GEMINI_MODEL;
-      }
-
-      server.middlewares.use(
-        '/api/describe',
-        async (req: IncomingMessage, res: ServerResponse) => {
-          try {
-            const chunks: Buffer[] = [];
-            for await (const chunk of req) {
-              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-            }
-            const rawBody = Buffer.concat(chunks).toString('utf-8');
-
-            const mod = await server.ssrLoadModule('/api/describe.ts');
-            const handler = mod.default as (
-              vercelReq: unknown,
-              vercelRes: unknown
-            ) => Promise<void>;
-
-            const fakeReq = {
-              method: req.method,
-              headers: req.headers,
-              body: rawBody || undefined,
-            };
-
-            const fakeRes = {
-              statusCode: 200,
-              setHeader(name: string, value: string) {
-                res.setHeader(name, value);
-                return this;
-              },
-              status(code: number) {
-                this.statusCode = code;
-                res.statusCode = code;
-                return this;
-              },
-              json(payload: unknown) {
-                if (!res.headersSent) {
-                  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-                }
-                res.end(JSON.stringify(payload));
-                return this;
-              },
-            };
-
-            await handler(fakeReq, fakeRes);
-          } catch (err) {
-            res.statusCode = 500;
-            res.setHeader('Content-Type', 'application/json; charset=utf-8');
-            res.end(
-              JSON.stringify({
-                error:
-                  err instanceof Error
-                    ? err.message
-                    : 'Local API middleware error.',
-              })
-            );
-          }
+      const envKeys = [
+        'GEMINI_API_KEY',
+        'GEMINI_MODEL',
+        'VITE_SUPABASE_URL',
+        'VITE_SUPABASE_PUBLISHABLE_KEY',
+        'VITE_SUPABASE_ANON_KEY',
+        'NEXT_PUBLIC_SUPABASE_URL',
+        'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
+        'NEXT_PUBLIC_SUPABASE_ANON_KEY',
+        'SUPABASE_URL',
+        'SUPABASE_ANON_KEY',
+      ];
+      for (const key of envKeys) {
+        if (env[key] && !process.env[key]) {
+          process.env[key] = env[key];
         }
-      );
+      }
+
+      const mountVercelRoute = (routePath: string, modulePath: string) => {
+        server.middlewares.use(
+          routePath,
+          async (req: IncomingMessage, res: ServerResponse) => {
+            try {
+              const chunks: Buffer[] = [];
+              for await (const chunk of req) {
+                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+              }
+              const rawBody = Buffer.concat(chunks).toString('utf-8');
+              const parsedUrl = new URL(req.url || '/', 'http://localhost');
+
+              const mod = await server.ssrLoadModule(modulePath);
+              const handler = mod.default as (
+                vercelReq: unknown,
+                vercelRes: unknown
+              ) => Promise<void>;
+
+              const fakeReq = {
+                method: req.method,
+                url: req.url,
+                query: Object.fromEntries(parsedUrl.searchParams.entries()),
+                headers: req.headers,
+                body: rawBody || undefined,
+              };
+
+              const fakeRes = {
+                statusCode: 200,
+                setHeader(name: string, value: string) {
+                  res.setHeader(name, value);
+                  return this;
+                },
+                status(code: number) {
+                  this.statusCode = code;
+                  res.statusCode = code;
+                  return this;
+                },
+                json(payload: unknown) {
+                  if (!res.headersSent) {
+                    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                  }
+                  res.end(JSON.stringify(payload));
+                  return this;
+                },
+              };
+
+              await handler(fakeReq, fakeRes);
+            } catch (err) {
+              res.statusCode = 500;
+              res.setHeader('Content-Type', 'application/json; charset=utf-8');
+              res.end(
+                JSON.stringify({
+                  error:
+                    err instanceof Error
+                      ? err.message
+                      : 'Local API middleware error.',
+                })
+              );
+            }
+          }
+        );
+      };
+
+      mountVercelRoute('/api/describe', '/api/describe.ts');
+      mountVercelRoute('/api/health', '/api/health.ts');
     },
   };
 }
@@ -86,6 +105,7 @@ export default defineConfig(({ mode }) => {
   );
 
   return {
+    envPrefix: ['VITE_', 'NEXT_PUBLIC_'],
     worker: {
       format: 'es',
     },

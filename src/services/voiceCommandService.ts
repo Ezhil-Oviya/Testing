@@ -1,3 +1,4 @@
+import type { PendingCallStage } from '../types/calling';
 import type { FaceRegistrationState } from '../types/faceRecognition';
 
 export type VoiceCommandIntent =
@@ -5,7 +6,12 @@ export type VoiceCommandIntent =
   | { type: 'DEACTIVATE_WALK_MODE' }
   | { type: 'START_FACE_REGISTRATION' }
   | { type: 'CANCEL_FACE_REGISTRATION' }
-  | { type: 'PROVIDE_PERSON_NAME'; name: string };
+  | { type: 'PROVIDE_PERSON_NAME'; name: string }
+  | { type: 'CALL_CONTACT'; query: string }
+  | { type: 'LIST_CALLABLE_CONTACTS' }
+  | { type: 'CONFIRM_CALL' }
+  | { type: 'CANCEL_CALL' }
+  | { type: 'SELECT_CALL_CANDIDATE'; selection: string; indexHint?: number };
 
 const NEGATION_OR_QUESTION_PREFIXES = [
   "don't",
@@ -37,12 +43,60 @@ const REGISTER_PERSON_PHRASES = [
   'register familiar person',
   'register a familiar person',
   'register new person',
+  'add a new contact',
+  'add new contact',
 ];
 
 const CANCEL_REGISTER_PHRASES = [
   'cancel registration',
   'stop registration',
   'exit registration',
+];
+
+const LIST_CONTACTS_PHRASES = [
+  'who can i call',
+  'who are my contacts',
+  'list contacts',
+  'list my contacts',
+  'show contacts',
+  'show my contacts',
+];
+
+const CANCEL_CALL_PHRASES = [
+  'cancel the call',
+  'cancel call',
+  'stop call',
+  'abort call',
+  'never mind',
+  'do not call',
+  "don't call",
+];
+
+const CONFIRM_CALL_PHRASES = [
+  'yes',
+  'yeah',
+  'yep',
+  'yes please',
+  'yes call',
+  'yes call him',
+  'yes call her',
+  'yes call them',
+  'confirm',
+  'confirm call',
+  'go ahead',
+  'call him',
+  'call her',
+  'call them',
+  'dial now',
+];
+
+const REJECT_CALL_PHRASES = [
+  'no',
+  'nope',
+  'no thanks',
+  'cancel',
+  'stop',
+  ...CANCEL_CALL_PHRASES,
 ];
 
 function normalizeTranscript(raw: string): string {
@@ -68,7 +122,6 @@ function matchesExactCommand(
     return false;
   }
 
-  // Reject long unrelated sentences to avoid accidental mode switches.
   const wordCount = normalized.split(' ').length;
   if (wordCount > 8) {
     return false;
@@ -92,7 +145,7 @@ function sanitizeSpokenName(rawName: string): string {
   if (!cleaned) return '';
   return cleaned
     .split(' ')
-    .slice(0, 3)
+    .slice(0, 4)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(' ');
 }
@@ -113,7 +166,6 @@ export function extractNameFromSpeech(rawTranscript: string): string {
     }
   }
 
-  // If user just spoke a short 1-3 word name directly during NAMING state.
   const words = trimmed
     .replace(/[.,!?;:"()]+/g, ' ')
     .trim()
@@ -128,13 +180,80 @@ export function extractNameFromSpeech(rawTranscript: string): string {
   return '';
 }
 
+function extractCallTarget(normalized: string): string | null {
+  if (hasNegationOrUnrelatedPrefix(normalized)) {
+    return null;
+  }
+
+  // Strip optional polite wrapper before matching "call <target>"
+  const stripped = normalized
+    .replace(/^(?:please|can you|could you|hey|hi)\s+/i, '')
+    .trim();
+
+  const callMatch = /^(?:call|phone|dial|ring)\s+(?:to\s+)?(.+)$/i.exec(stripped);
+  if (!callMatch?.[1]) return null;
+
+  const target = callMatch[1]
+    .replace(/^(?:up|on the phone)\s+/i, '')
+    .trim();
+  if (!target || target === 'him' || target === 'her' || target === 'them') {
+    return null;
+  }
+  return target;
+}
+
+function extractDisambiguationIndex(normalized: string): number | undefined {
+  if (/\b(?:first|1st|one|1)\b/.test(normalized)) return 0;
+  if (/\b(?:second|2nd|two|2)\b/.test(normalized)) return 1;
+  if (/\b(?:third|3rd|three|3)\b/.test(normalized)) return 2;
+  if (/\b(?:fourth|4th|four|4)\b/.test(normalized)) return 3;
+  return undefined;
+}
+
 export function parseVoiceCommand(
   rawTranscript: string,
-  registrationState: FaceRegistrationState
+  registrationState: FaceRegistrationState,
+  pendingCallStage: PendingCallStage = 'IDLE'
 ): VoiceCommandIntent | null {
   const normalized = normalizeTranscript(rawTranscript);
   if (!normalized) return null;
 
+  // 1. Handle active call confirmation / disambiguation responses first.
+  if (pendingCallStage === 'CONFIRMING') {
+    if (matchesExactCommand(normalized, CONFIRM_CALL_PHRASES)) {
+      return { type: 'CONFIRM_CALL' };
+    }
+    if (
+      REJECT_CALL_PHRASES.some(
+        (p) => normalized === p || normalized === `please ${p}`
+      )
+    ) {
+      return { type: 'CANCEL_CALL' };
+    }
+  }
+
+  if (pendingCallStage === 'DISAMBIGUATING') {
+    if (
+      REJECT_CALL_PHRASES.some(
+        (p) => normalized === p || normalized === `please ${p}`
+      )
+    ) {
+      return { type: 'CANCEL_CALL' };
+    }
+    const indexHint = extractDisambiguationIndex(normalized);
+    return {
+      type: 'SELECT_CALL_CANDIDATE',
+      selection: normalized,
+      indexHint,
+    };
+  }
+
+  // 2. Always allow explicit "cancel the call" even outside confirmation.
+  if (matchesExactCommand(normalized, CANCEL_CALL_PHRASES)) {
+    return { type: 'CANCEL_CALL' };
+  }
+
+  // 3. Registration cancellation.
   if (
     registrationState !== 'IDLE' &&
     matchesExactCommand(normalized, CANCEL_REGISTER_PHRASES)
@@ -142,6 +261,7 @@ export function parseVoiceCommand(
     return { type: 'CANCEL_FACE_REGISTRATION' };
   }
 
+  // 4. Walk mode switching.
   if (matchesExactCommand(normalized, ACTIVATE_WALK_PHRASES)) {
     return { type: 'ACTIVATE_WALK_MODE' };
   }
@@ -150,6 +270,17 @@ export function parseVoiceCommand(
     return { type: 'DEACTIVATE_WALK_MODE' };
   }
 
+  // 5. Contact listing & voice calling.
+  if (matchesExactCommand(normalized, LIST_CONTACTS_PHRASES)) {
+    return { type: 'LIST_CALLABLE_CONTACTS' };
+  }
+
+  const callTarget = extractCallTarget(normalized);
+  if (callTarget) {
+    return { type: 'CALL_CONTACT', query: callTarget };
+  }
+
+  // 6. Face registration.
   if (matchesExactCommand(normalized, REGISTER_PERSON_PHRASES)) {
     return { type: 'START_FACE_REGISTRATION' };
   }

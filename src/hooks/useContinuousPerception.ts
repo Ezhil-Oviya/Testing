@@ -10,10 +10,8 @@ import type {
   PerceptionDiagnostics,
   WorkerStatus,
 } from '../types/detection';
-import type {
-  DecryptedPersonProfile,
-  FaceRecognitionMatch,
-} from '../types/faceRecognition';
+import type { DecryptedContactFaceProfile } from '../types/contact';
+import type { FaceRecognitionMatch } from '../types/faceRecognition';
 import {
   detectFacesForVideoFrame,
   loadVideoFaceDetectionModel,
@@ -95,12 +93,13 @@ export interface UseContinuousPerceptionOptions {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   cameraStatus: CameraStatus;
   activeMode: AppMode;
-  registeredProfiles: DecryptedPersonProfile[];
+  registeredProfiles: DecryptedContactFaceProfile[];
   recognitionEnabled: boolean;
   recognitionThreshold?: number;
   pauseBackgroundRecognition?: boolean;
   onDetectionUpdate?: (summary: DetectionSummary) => void;
   onRecognitionMatch?: (match: FaceRecognitionMatch) => void;
+  onMultiFaceRecognition?: (faces: DetectedFace[]) => void;
 }
 
 export function useContinuousPerception({
@@ -113,6 +112,7 @@ export function useContinuousPerception({
   pauseBackgroundRecognition = false,
   onDetectionUpdate,
   onRecognitionMatch,
+  onMultiFaceRecognition,
 }: UseContinuousPerceptionOptions) {
   const [liveObjects, setLiveObjects] = useState<DetectedObject[]>([]);
   const [liveFaces, setLiveFaces] = useState<DetectedFace[]>([]);
@@ -139,6 +139,8 @@ export function useContinuousPerception({
   onDetectionUpdateRef.current = onDetectionUpdate;
   const onRecognitionMatchRef = useRef(onRecognitionMatch);
   onRecognitionMatchRef.current = onRecognitionMatch;
+  const onMultiFaceRecognitionRef = useRef(onMultiFaceRecognition);
+  onMultiFaceRecognitionRef.current = onMultiFaceRecognition;
 
   const activeModeRef = useRef(activeMode);
   activeModeRef.current = activeMode;
@@ -192,8 +194,12 @@ export function useContinuousPerception({
   const bitmapPendingRef = useRef(false);
   const frameSeqRef = useRef(0);
   const lastRecognitionAtRef = useRef(0);
-  const latestMatchBadgeRef = useRef<{
-    match: FaceRecognitionMatch;
+  const latestMatchBadgesRef = useRef<{
+    matches: Array<{
+      bboxCenterX: number;
+      bboxCenterY: number;
+      match: FaceRecognitionMatch;
+    }>;
     at: number;
   } | null>(null);
 
@@ -267,7 +273,7 @@ export function useContinuousPerception({
         latestFacesRef.current = [];
         latestObjectSummaryRef.current = '';
         latestFaceSummaryRef.current = '';
-        latestMatchBadgeRef.current = null;
+        latestMatchBadgesRef.current = null;
         setLiveObjects([]);
         setLiveFaces([]);
         setObjectSummaryText('');
@@ -435,7 +441,6 @@ export function useContinuousPerception({
         cancelled ||
         pauseRecogRef.current ||
         !recognitionEnabledRef.current ||
-        profilesRef.current.length === 0 ||
         faces.length === 0
       ) {
         return;
@@ -460,52 +465,107 @@ export function useContinuousPerception({
       const now = performance.now();
       if (now - lastRecognitionAtRef.current < minInterval) return;
 
-      // Pick the largest detected face to identify.
-      const primaryFace = [...faces].sort(
-        (a, b) => b.bbox.width * b.bbox.height - a.bbox.width * a.bbox.height
-      )[0];
-      if (!primaryFace) return;
+      // Support multiple faces per frame (up to 4 largest faces) without stalling object detection.
+      const candidateFaces = [...faces]
+        .sort((a, b) => b.bbox.width * b.bbox.height - a.bbox.width * a.bbox.height)
+        .slice(0, 4);
 
-      const aligned = assessAndAlignFace(
-        faceCanvas,
-        width,
-        height,
-        primaryFace,
-        false
-      );
-      if (!aligned || !aligned.quality.suitable) {
+      const alignedPairs: Array<{
+        face: DetectedFace;
+        imageData: ImageData;
+      }> = [];
+
+      for (const f of candidateFaces) {
+        const aligned = assessAndAlignFace(faceCanvas, width, height, f, false);
+        if (aligned && aligned.quality.suitable) {
+          alignedPairs.push({ face: f, imageData: aligned.imageData });
+        }
+      }
+
+      if (alignedPairs.length === 0) {
         return;
       }
 
       lastRecognitionAtRef.current = now;
-      client
-        .extractEmbedding(aligned.imageData)
-        .then((res) => {
-          if (cancelled) return;
-          metricsRef.current.recognitionTimestamps.push(performance.now());
-          metricsRef.current.recognitionBackend = res.backend;
-          const prev = metricsRef.current.avgRecognitionLatencyMs;
-          metricsRef.current.avgRecognitionLatencyMs =
-            prev === 0 ? res.inferenceMs : prev * 0.7 + res.inferenceMs * 0.3;
+      void (async () => {
+        try {
+          const perFaceMatches: Array<{
+            face: DetectedFace;
+            bboxCenterX: number;
+            bboxCenterY: number;
+            match: FaceRecognitionMatch;
+          }> = [];
 
-          const match = matchFaceEmbedding(
-            res.embedding,
-            profilesRef.current,
-            thresholdRef.current
-          );
-          latestMatchBadgeRef.current = { match, at: Date.now() };
-          setLastRecognitionMatch(match);
-          onRecognitionMatchRef.current?.(match);
-        })
-        .catch((err) => {
+          for (const item of alignedPairs) {
+            if (cancelled) return;
+            const res = await client.extractEmbedding(item.imageData);
+            if (cancelled) return;
+
+            metricsRef.current.recognitionTimestamps.push(performance.now());
+            metricsRef.current.recognitionBackend = res.backend;
+            const prev = metricsRef.current.avgRecognitionLatencyMs;
+            metricsRef.current.avgRecognitionLatencyMs =
+              prev === 0 ? res.inferenceMs : prev * 0.7 + res.inferenceMs * 0.3;
+
+            const match = matchFaceEmbedding(
+              res.embedding,
+              profilesRef.current,
+              thresholdRef.current
+            );
+
+            perFaceMatches.push({
+              face: item.face,
+              bboxCenterX: item.face.bbox.x + item.face.bbox.width / 2,
+              bboxCenterY: item.face.bbox.y + item.face.bbox.height / 2,
+              match,
+            });
+          }
+
+          if (cancelled || perFaceMatches.length === 0) return;
+
+          latestMatchBadgesRef.current = {
+            matches: perFaceMatches.map((m) => ({
+              bboxCenterX: m.bboxCenterX,
+              bboxCenterY: m.bboxCenterY,
+              match: m.match,
+            })),
+            at: Date.now(),
+          };
+
+          const primary = perFaceMatches[0].match;
+          setLastRecognitionMatch(primary);
+          onRecognitionMatchRef.current?.(primary);
+
+          const annotatedForCallback: DetectedFace[] = faces.map((f) => {
+            const cx = f.bbox.x + f.bbox.width / 2;
+            const cy = f.bbox.y + f.bbox.height / 2;
+            const hit = perFaceMatches.find(
+              (m) => Math.hypot(m.bboxCenterX - cx, m.bboxCenterY - cy) < Math.max(40, width * 0.12)
+            );
+            return hit
+              ? {
+                  ...f,
+                  matchStatus: hit.match.status,
+                  matchedName: hit.match.name,
+                  contactId: hit.match.contactId,
+                  relationship: hit.match.relationship,
+                  similarity: hit.match.similarity,
+                }
+              : {
+                  ...f,
+                  matchStatus: 'unknown',
+                };
+          });
+
+          onMultiFaceRecognitionRef.current?.(annotatedForCallback);
+        } catch (err) {
           if (!cancelled) {
             setRecognitionError(
-              err instanceof Error
-                ? err.message
-                : 'Face recognition error.'
+              err instanceof Error ? err.message : 'Face recognition error.'
             );
           }
-        });
+        }
+      })();
     };
 
     const runFaceSample = (
@@ -547,26 +607,34 @@ export function useContinuousPerception({
               Math.max(MIN_FACE_INTERVAL_MS, Math.round(smoothed * 2.5))
             );
 
-            // Attach recent recognition match onto primary face if fresh (<2.5s).
-            const badge = latestMatchBadgeRef.current;
-            const annotatedFaces =
+            // Attach fresh recognition matches (<2.8s) onto all matched faces in frame.
+            const badgeBatch = latestMatchBadgesRef.current;
+            const annotatedFaces: DetectedFace[] =
               res.faces.length > 0 &&
-              badge &&
-              Date.now() - badge.at < 2500
-                ? res.faces.map((f, idx) =>
-                    idx === 0
-                      ? {
-                          ...f,
-                          matchStatus: badge.match.status,
-                          matchedName: badge.match.name,
-                          similarity: badge.match.similarity,
-                        }
-                      : f
-                  )
+              badgeBatch &&
+              Date.now() - badgeBatch.at < 2800
+                ? res.faces.map((f) => {
+                    const cx = f.bbox.x + f.bbox.width / 2;
+                    const cy = f.bbox.y + f.bbox.height / 2;
+                    const hit = badgeBatch.matches.find(
+                      (m) =>
+                        Math.hypot(m.bboxCenterX - cx, m.bboxCenterY - cy) <
+                        Math.max(40, width * 0.14)
+                    );
+                    if (!hit) return f;
+                    return {
+                      ...f,
+                      matchStatus: hit.match.status,
+                      matchedName: hit.match.name,
+                      contactId: hit.match.contactId,
+                      relationship: hit.match.relationship,
+                      similarity: hit.match.similarity,
+                    };
+                  })
                 : res.faces;
 
             if (res.faces.length === 0) {
-              latestMatchBadgeRef.current = null;
+              latestMatchBadgesRef.current = null;
             }
 
             latestFacesRef.current = annotatedFaces;

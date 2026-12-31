@@ -33,6 +33,8 @@ export interface DetectedFace {
   keypoints?: FaceKeypoint[];
   matchStatus?: 'recognized' | 'uncertain' | 'unknown' | 'skipped';
   matchedName?: string;
+  contactId?: string;
+  relationship?: string;
   similarity?: number;
 }
 

@@ -36,7 +36,9 @@ export interface FaceQualityReport {
 export interface FaceRecognitionMatch {
   status: 'recognized' | 'uncertain' | 'unknown';
   personId?: string;
+  contactId?: string;
   name?: string;
+  relationship?: string;
   similarity: number;
   threshold: number;
 }

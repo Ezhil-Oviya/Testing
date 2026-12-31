@@ -4,6 +4,7 @@ node_modules/
 # Build output
 dist/
 .vercel/
+supabase/.temp/
 *.tsbuildinfo
 
 # Environment variables
@@ -21,3 +22,5 @@ public/ort-wasm/
 npm-debug.log*
 .DS_Store
 Thumbs.db
+
+.vercel
