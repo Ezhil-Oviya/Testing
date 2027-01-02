@@ -84,10 +84,10 @@ export function assessAndAlignFace(
 
   if (!confidenceOk || !sizeOk || !frontalOk) {
     const reason = !confidenceOk
-      ? 'Face not clearly visible.'
+      ? 'I cannot see a face clearly. Please move slightly towards the camera.'
       : !sizeOk
-      ? 'Move the person slightly closer to the camera.'
-      : 'Please face the camera directly.';
+      ? 'I cannot see a face clearly. Please move slightly towards the camera.'
+      : 'Please ask the person to look towards the camera.';
     return {
       imageData: new ImageData(ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE),
       quality: {
@@ -100,6 +100,7 @@ export function assessAndAlignFace(
         sharpnessOk: false,
         meanLuma: 0,
         sharpness: 0,
+        qualityScore: 0,
       },
     };
   }
@@ -132,19 +133,27 @@ export function assessAndAlignFace(
   const imageData = ctx.getImageData(0, 0, ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE);
   const { meanLuma, stdLuma, sharpness } = measureCropQuality(imageData);
 
-  const lightingOk = meanLuma >= 40 && meanLuma <= 228 && stdLuma >= 18;
+  const lightingOk = meanLuma >= 38 && meanLuma <= 230 && stdLuma >= 18;
   const sharpnessOk = sharpness >= (strictForRegistration ? 10 : 6);
   const suitable = confidenceOk && sizeOk && frontalOk && lightingOk && sharpnessOk;
 
   let reason = 'Good frontal face sample.';
   if (!lightingOk) {
     reason =
-      meanLuma < 40
-        ? 'Insufficient brightness on the face for registration.'
-        : 'Face exposure is uneven or washed out.';
+      'Please move to an area with clearer, more even illumination on the face.';
   } else if (!sharpnessOk) {
-    reason = 'Image is slightly blurry; hold steady for a moment.';
+    reason = 'The image is slightly blurry. Please hold steady for a moment.';
   }
+
+  const confFactor = Math.min(1, Math.max(0.1, (face.score ?? 0.5)));
+  const sharpFactor = Math.min(1, Math.max(0.1, sharpness / 24));
+  const lumaCenterFactor = Math.max(
+    0.2,
+    1 - Math.abs(meanLuma - 128) / 140
+  );
+  const qualityScore = suitable
+    ? Number((0.4 * confFactor + 0.4 * sharpFactor + 0.2 * lumaCenterFactor).toFixed(3))
+    : 0;
 
   return {
     imageData,
@@ -158,6 +167,7 @@ export function assessAndAlignFace(
       sharpnessOk,
       meanLuma: Math.round(meanLuma),
       sharpness: Number(sharpness.toFixed(1)),
+      qualityScore,
     },
   };
 }

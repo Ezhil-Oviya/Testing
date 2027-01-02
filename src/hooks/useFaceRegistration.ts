@@ -13,14 +13,13 @@ import { detectFacesForVideoFrame } from '../services/faceDetectionService';
 import { assessAndAlignFace } from '../services/faceQualityService';
 import { FaceRecognitionWorkerClient } from '../services/faceRecognitionService';
 
-const REQUIRED_SAMPLES = 6;
+const REQUIRED_SAMPLES = 5;
 
 const SAMPLE_PROMPTS = [
-  'Hold steady and look straight ahead.',
-  'Great. Slightly tilt or turn the face a little for another angle.',
-  'Captured. Hold under clear lighting for the next sample.',
-  'Halfway there. Look slightly toward the camera again.',
-  'Almost done. One more natural angle.',
+  'Perfect. I have detected a face. Hold steady for a moment.',
+  'Great. Keep facing the camera slightly turned if needed.',
+  'Capturing additional facial angles for reliability.',
+  'Almost done. Hold steady.',
   'Final sample captured.',
 ];
 
@@ -29,9 +28,14 @@ export interface UseFaceRegistrationOptions {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   cameraStatus: CameraStatus;
   onStartCamera: () => Promise<boolean>;
-  onSpeakPrompt: (text: string, priority?: 'high' | 'normal') => void;
+  onSpeakPrompt: (
+    text: string,
+    priority?: 'high' | 'normal',
+    expectReply?: boolean
+  ) => void;
   ensureRecognitionWorker: () => FaceRecognitionWorkerClient;
   onEnrollmentSaved: () => Promise<void>;
+  onSamplesCapturedForNaming?: () => void;
 }
 
 export function useFaceRegistration({
@@ -42,6 +46,7 @@ export function useFaceRegistration({
   onSpeakPrompt,
   ensureRecognitionWorker,
   onEnrollmentSaved,
+  onSamplesCapturedForNaming,
 }: UseFaceRegistrationOptions) {
   const [regState, setRegState] = useState<FaceRegistrationState>('IDLE');
   const [consentConfirmed, setConsentConfirmed] = useState(false);
@@ -54,15 +59,21 @@ export function useFaceRegistration({
   const [pendingPhone, setPendingPhone] = useState<string>('');
   const [pendingRelationship, setPendingRelationship] = useState<string>('');
   const [pendingNotes, setPendingNotes] = useState<string>('');
-  const [targetContactId, setTargetContactId] = useState<string | undefined>(undefined);
+  const [targetContactId, setTargetContactId] = useState<string | undefined>(
+    undefined
+  );
 
   const embeddingsRef = useRef<number[][]>([]);
+  const qualityWeightsRef = useRef<number[]>([]);
   const cancelTokenRef = useRef(0);
   const lastFeedbackAtRef = useRef(0);
+  const onSamplesReadyRef = useRef(onSamplesCapturedForNaming);
+  onSamplesReadyRef.current = onSamplesCapturedForNaming;
 
   const cancelRegistration = useCallback(() => {
     cancelTokenRef.current += 1;
     embeddingsRef.current = [];
+    qualityWeightsRef.current = [];
     setRegState('IDLE');
     setSamplesCollected(0);
     setQualityFeedback('');
@@ -80,24 +91,103 @@ export function useFaceRegistration({
     cancelRegistration();
   }, [cancelRegistration, userId]);
 
+  const persistExistingOrNewContact = useCallback(
+    async (details: {
+      contactId?: string;
+      fullName: string;
+      phoneNumber?: string;
+      relationship?: string;
+      notes?: string;
+    }) => {
+      if (!userId) {
+        throw new Error('Please sign in first.');
+      }
+      if (embeddingsRef.current.length === 0) {
+        throw new Error(
+          'No facial embeddings captured. Please start registration again.'
+        );
+      }
+
+      const cleanName = details.fullName.trim();
+      if (!cleanName) {
+        throw new Error('Please provide the person’s name.');
+      }
+
+      setRegState('SAVING');
+      setError(null);
+      setQualityFeedback(`Encrypting and saving profile for ${cleanName}…`);
+
+      try {
+        let contactId = details.contactId ?? targetContactId;
+        if (!contactId) {
+          const created = await createUserContact(userId, {
+            fullName: cleanName,
+            phoneNumber: details.phoneNumber?.trim() ?? '',
+            relationship: details.relationship?.trim() || undefined,
+            notes: details.notes?.trim() || undefined,
+            contactSource: 'sightmate',
+            consentGiven: true,
+          });
+          contactId = created.id;
+        }
+
+        await saveContactFacialProfile({
+          userId,
+          contactId,
+          embeddings: embeddingsRef.current,
+          qualityWeights: qualityWeightsRef.current,
+        });
+        await onEnrollmentSaved();
+
+        embeddingsRef.current = [];
+        qualityWeightsRef.current = [];
+        setTargetContactId(undefined);
+        setRegState('COMPLETE');
+        setQualityFeedback(
+          `${cleanName} has been successfully registered with encrypted facial recognition.`
+        );
+        onSpeakPrompt(
+          `${cleanName} has been successfully registered. I will now recognise them whenever I detect them.`,
+          'high',
+          false
+        );
+      } catch (err) {
+        setRegState('ERROR');
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Failed to save contact profile.';
+        setError(msg);
+        onSpeakPrompt(msg, 'high', false);
+      }
+    },
+    [onEnrollmentSaved, onSpeakPrompt, targetContactId, userId]
+  );
+
   const startRegistration = useCallback(
-    async (options: {
-      contact?: ContactRecord;
-      draft?: ContactInput;
-      viaVoice?: boolean;
-    } = {}) => {
+    async (
+      options: {
+        contact?: ContactRecord;
+        draft?: ContactInput;
+        viaVoice?: boolean;
+      } = {}
+    ) => {
       if (!userId) {
         const msg = 'Please sign in to register contacts and facial profiles.';
         setError(msg);
-        onSpeakPrompt(msg, 'high');
+        onSpeakPrompt(msg, 'high', false);
         return;
       }
 
-      if (!consentConfirmed && !options.viaVoice && !options.draft?.consentGiven) {
+      if (
+        !consentConfirmed &&
+        !options.viaVoice &&
+        !options.draft?.consentGiven
+      ) {
         const msg =
           'Please confirm informed consent before registering a facial profile.';
         setError(msg);
-        onSpeakPrompt(msg, 'high');
+        onSpeakPrompt(msg, 'high', false);
         return;
       }
 
@@ -107,12 +197,17 @@ export function useFaceRegistration({
 
       setError(null);
       embeddingsRef.current = [];
+      qualityWeightsRef.current = [];
       setSamplesCollected(0);
       setLastQuality(null);
 
       setTargetContactId(options.contact?.id);
-      setPendingName(options.contact?.fullName ?? options.draft?.fullName ?? '');
-      setPendingPhone(options.contact?.phoneNumber ?? options.draft?.phoneNumber ?? '');
+      setPendingName(
+        options.contact?.fullName ?? options.draft?.fullName ?? ''
+      );
+      setPendingPhone(
+        options.contact?.phoneNumber ?? options.draft?.phoneNumber ?? ''
+      );
       setPendingRelationship(
         options.contact?.relationship ?? options.draft?.relationship ?? ''
       );
@@ -122,7 +217,10 @@ export function useFaceRegistration({
         const started = await onStartCamera();
         if (!started) {
           setRegState('ERROR');
-          setError('Camera could not be started for face registration.');
+          const msg =
+            'Camera could not be started for face registration. Please allow camera access.';
+          setError(msg);
+          onSpeakPrompt(msg, 'high', false);
           return;
         }
       }
@@ -130,12 +228,15 @@ export function useFaceRegistration({
       ensureRecognitionWorker();
 
       setRegState('CAPTURING');
-      setQualityFeedback("Position the person's face in front of the camera.");
+      setQualityFeedback(
+        'Please ask the person to stand in front of the camera.'
+      );
       onSpeakPrompt(
         options.contact
-          ? `Enrolling face for ${options.contact.fullName}. Please position their face in front of the camera.`
-          : "Please position the person's face in front of the camera.",
-        'high'
+          ? `Sure. Enrolling face for ${options.contact.fullName}. Please ask them to stand in front of the camera.`
+          : 'Sure. Please ask the person to stand in front of the camera. I will try to detect their face.',
+        'high',
+        false
       );
     },
     [
@@ -190,30 +291,36 @@ export function useFaceRegistration({
         if (cancelTokenRef.current !== token) return;
 
         if (faceRes.faces.length === 0) {
-          const msg = 'No face detected. Hold the face inside the camera frame.';
+          const msg =
+            'I cannot see a face clearly. Please move slightly towards the camera.';
           setQualityFeedback(msg);
           if (Date.now() - lastFeedbackAtRef.current > 4500) {
             lastFeedbackAtRef.current = Date.now();
-            onSpeakPrompt(msg, 'normal');
+            onSpeakPrompt(msg, 'normal', false);
           }
           timerId = window.setTimeout(() => void stepCapture(), 450);
           return;
         }
 
         if (faceRes.faces.length > 1) {
-          const msg =
-            'Multiple faces detected. Ensure only the contact to register is in front of the camera.';
+          const msg = `I can see ${faceRes.faces.length} people. Please make sure only the person you want to register is in front of the camera.`;
           setQualityFeedback(msg);
           if (Date.now() - lastFeedbackAtRef.current > 4500) {
             lastFeedbackAtRef.current = Date.now();
-            onSpeakPrompt(msg, 'normal');
+            onSpeakPrompt(msg, 'normal', false);
           }
           timerId = window.setTimeout(() => void stepCapture(), 500);
           return;
         }
 
         const primaryFace = faceRes.faces[0];
-        const aligned = assessAndAlignFace(scratchCanvas, w, h, primaryFace, true);
+        const aligned = assessAndAlignFace(
+          scratchCanvas,
+          w,
+          h,
+          primaryFace,
+          true
+        );
         if (!aligned) {
           timerId = window.setTimeout(() => void stepCapture(), 400);
           return;
@@ -224,7 +331,7 @@ export function useFaceRegistration({
           setQualityFeedback(aligned.quality.reason);
           if (Date.now() - lastFeedbackAtRef.current > 4500) {
             lastFeedbackAtRef.current = Date.now();
-            onSpeakPrompt(aligned.quality.reason, 'normal');
+            onSpeakPrompt(aligned.quality.reason, 'normal', false);
           }
           timerId = window.setTimeout(() => void stepCapture(), 450);
           return;
@@ -238,34 +345,43 @@ export function useFaceRegistration({
         if (cancelTokenRef.current !== token) return;
 
         embeddingsRef.current.push(embedding);
+        qualityWeightsRef.current.push(aligned.quality.qualityScore || 0.7);
         const count = embeddingsRef.current.length;
         setSamplesCollected(count);
 
+        if (count === 1 && !targetContactId && !pendingName.trim()) {
+          lastFeedbackAtRef.current = Date.now();
+          onSpeakPrompt('Perfect. I have detected a face.', 'normal', false);
+        }
+
         if (count >= REQUIRED_SAMPLES) {
-          // If contact details (name + phone) were already entered before capture, save immediately!
-          if (targetContactId || (pendingName.trim() && pendingPhone.trim())) {
-            await persistContactAndBiometrics(
-              pendingName.trim(),
-              pendingPhone.trim(),
-              pendingRelationship.trim(),
-              pendingNotes.trim()
-            );
+          // Pre-selected existing contact or pre-filled manual form saves immediately.
+          if (targetContactId || pendingName.trim()) {
+            await persistExistingOrNewContact({
+              contactId: targetContactId,
+              fullName: pendingName.trim(),
+              phoneNumber: pendingPhone.trim(),
+              relationship: pendingRelationship.trim(),
+              notes: pendingNotes.trim(),
+            });
             return;
           }
 
           setRegState('NAMING');
           setQualityFeedback(
-            'Face samples captured. Enter the contact name and phone number below to save.'
+            'Face samples captured. Waiting for contact name…'
           );
-          onSpeakPrompt(
-            'Face samples captured. Please enter or say the contact name and phone number.',
-            'high'
-          );
+          if (onSamplesReadyRef.current) {
+            onSamplesReadyRef.current();
+          } else {
+            onSpeakPrompt("What is this person's name?", 'high', true);
+          }
           return;
         }
 
         setRegState('CAPTURING');
-        const hint = SAMPLE_PROMPTS[count] ?? 'Hold steady for next sample…';
+        const hint =
+          SAMPLE_PROMPTS[count] ?? 'Hold steady for next sample…';
         setQualityFeedback(
           `Captured sample ${count} of ${REQUIRED_SAMPLES}. ${hint}`
         );
@@ -278,49 +394,7 @@ export function useFaceRegistration({
             ? err.message
             : 'Failed during face enrollment capture.';
         setError(msg);
-        onSpeakPrompt(msg, 'high');
-      }
-    };
-
-    const persistContactAndBiometrics = async (
-      cleanName: string,
-      cleanPhone: string,
-      cleanRel: string,
-      cleanNotes: string
-    ) => {
-      if (!userId) return;
-      setRegState('SAVING');
-      setQualityFeedback(`Encrypting and saving profile for ${cleanName}…`);
-      try {
-        let contactId = targetContactId;
-        if (!contactId) {
-          const created = await createUserContact(userId, {
-            fullName: cleanName,
-            phoneNumber: cleanPhone,
-            relationship: cleanRel || undefined,
-            notes: cleanNotes || undefined,
-            consentGiven: true,
-          });
-          contactId = created.id;
-        }
-        await saveContactFacialProfile({
-          userId,
-          contactId,
-          embeddings: embeddingsRef.current,
-        });
-        await onEnrollmentSaved();
-        embeddingsRef.current = [];
-        setRegState('COMPLETE');
-        setQualityFeedback(
-          `${cleanName} and their encrypted facial profile have been saved.`
-        );
-        onSpeakPrompt(`${cleanName} has been registered successfully.`, 'high');
-      } catch (err) {
-        setRegState('ERROR');
-        const msg =
-          err instanceof Error ? err.message : 'Failed to save contact profile.';
-        setError(msg);
-        onSpeakPrompt(msg, 'high');
+        onSpeakPrompt(msg, 'high', false);
       }
     };
 
@@ -335,82 +409,28 @@ export function useFaceRegistration({
   }, [
     cameraStatus,
     ensureRecognitionWorker,
-    onEnrollmentSaved,
     onSpeakPrompt,
     pendingName,
     pendingNotes,
     pendingPhone,
     pendingRelationship,
+    persistExistingOrNewContact,
     regState,
     targetContactId,
-    userId,
     videoRef,
   ]);
 
   const submitContactDetailsAndSave = useCallback(
     async (details: {
+      contactId?: string;
       fullName: string;
-      phoneNumber: string;
+      phoneNumber?: string;
       relationship?: string;
       notes?: string;
     }) => {
-      if (!userId) {
-        setError('Please sign in first.');
-        return;
-      }
-      const cleanName = details.fullName.trim();
-      const cleanPhone = details.phoneNumber.trim();
-      if (!cleanName) {
-        setError('Please enter the contact full name.');
-        return;
-      }
-      if (!cleanPhone && !targetContactId) {
-        setError('Please enter a valid phone number for voice calling.');
-        return;
-      }
-      if (embeddingsRef.current.length === 0) {
-        setRegState('ERROR');
-        setError('No facial embeddings captured. Please start enrollment again.');
-        return;
-      }
-
-      setRegState('SAVING');
-      setError(null);
-      setQualityFeedback(`Encrypting and saving ${cleanName}…`);
-
-      try {
-        let contactId = targetContactId;
-        if (!contactId) {
-          const created = await createUserContact(userId, {
-            fullName: cleanName,
-            phoneNumber: cleanPhone,
-            relationship: details.relationship?.trim() || undefined,
-            notes: details.notes?.trim() || undefined,
-            consentGiven: true,
-          });
-          contactId = created.id;
-        }
-        await saveContactFacialProfile({
-          userId,
-          contactId,
-          embeddings: embeddingsRef.current,
-        });
-        await onEnrollmentSaved();
-        embeddingsRef.current = [];
-        setRegState('COMPLETE');
-        setQualityFeedback(
-          `${cleanName} registered with ${REQUIRED_SAMPLES} encrypted facial embeddings.`
-        );
-        onSpeakPrompt(`${cleanName} has been registered successfully.`, 'high');
-      } catch (err) {
-        setRegState('ERROR');
-        const msg =
-          err instanceof Error ? err.message : 'Failed to save contact profile.';
-        setError(msg);
-        onSpeakPrompt(msg, 'high');
-      }
+      await persistExistingOrNewContact(details);
     },
-    [onEnrollmentSaved, onSpeakPrompt, targetContactId, userId]
+    [persistExistingOrNewContact]
   );
 
   return {

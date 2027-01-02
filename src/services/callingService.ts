@@ -51,6 +51,24 @@ function levenshteinDistance(a: string, b: string): number {
   return dp[m][n];
 }
 
+export function getPrimaryPhoneForContact(contact: ContactRecord): string {
+  if (contact.phoneNumber?.trim()) {
+    return contact.phoneNumber.trim();
+  }
+  const firstListed = contact.phoneNumbers?.find((p) => p.value?.trim());
+  return firstListed?.value?.trim() ?? '';
+}
+
+export function formatPhoneForSpeech(rawPhone: string): string {
+  const cleaned = rawPhone.trim();
+  if (!cleaned) return '';
+  return cleaned
+    .split('')
+    .map((ch) => (ch === '+' ? 'plus' : /\d/.test(ch) ? ch : ''))
+    .filter(Boolean)
+    .join(' ');
+}
+
 export function sanitizeAndValidatePhoneNumber(rawPhone: string): {
   valid: boolean;
   dialDigits: string;
@@ -103,17 +121,128 @@ export type ContactSearchOutcome =
   | { status: 'ambiguous'; candidates: CallCandidate[] }
   | { status: 'not-found' };
 
+function contactToCandidate(
+  contact: ContactRecord,
+  score: number,
+  matchReason: CallCandidate['matchReason']
+): CallCandidate {
+  const allPhones = (contact.phoneNumbers ?? [])
+    .map((p) => p.value.trim())
+    .filter(Boolean);
+  const primary = getPrimaryPhoneForContact(contact);
+  if (primary && !allPhones.includes(primary)) {
+    allPhones.unshift(primary);
+  }
+  return {
+    contactId: contact.id,
+    fullName: contact.fullName,
+    phoneNumber: primary,
+    phoneNumbers: allPhones,
+    relationship: contact.relationship,
+    score,
+    matchReason,
+  };
+}
+
+function tryTemporalRegistrationMatch(
+  cleanQuery: string,
+  contacts: ContactRecord[],
+  nowMs: number
+): ContactSearchOutcome | null {
+  const wantsRegistered =
+    /(?:person|someone|contact|one)\s+(?:i|we)\s+registered/.test(cleanQuery) ||
+    /(?:last|latest|recent|yesterday|today)\s+(?:registered|enrolled)/.test(
+      cleanQuery
+    );
+  if (!wantsRegistered) return null;
+
+  const enrolled = contacts.filter((c) => c.hasFacialProfile || c.faceEnrolledAt);
+  if (enrolled.length === 0) {
+    return { status: 'not-found' };
+  }
+
+  const sorted = [...enrolled].sort(
+    (a, b) =>
+      (b.faceEnrolledAt ?? b.updatedAt ?? b.createdAt) -
+      (a.faceEnrolledAt ?? a.updatedAt ?? a.createdAt)
+  );
+
+  if (cleanQuery.includes('yesterday')) {
+    const startOfToday = new Date(nowMs);
+    startOfToday.setHours(0, 0, 0, 0);
+    const yesterdayStart = startOfToday.getTime() - 24 * 60 * 60 * 1000;
+    const yesterdayMatches = sorted.filter((c) => {
+      const ts = c.faceEnrolledAt ?? c.createdAt;
+      return ts >= yesterdayStart && ts < startOfToday.getTime();
+    });
+    if (yesterdayMatches.length === 1) {
+      return {
+        status: 'single',
+        candidate: contactToCandidate(yesterdayMatches[0], 0.96, 'recent-enrollment'),
+      };
+    }
+    if (yesterdayMatches.length > 1) {
+      return {
+        status: 'ambiguous',
+        candidates: yesterdayMatches
+          .slice(0, 4)
+          .map((c) => contactToCandidate(c, 0.92, 'recent-enrollment')),
+      };
+    }
+    return { status: 'not-found' };
+  }
+
+  if (cleanQuery.includes('today')) {
+    const startOfToday = new Date(nowMs);
+    startOfToday.setHours(0, 0, 0, 0);
+    const todayMatches = sorted.filter(
+      (c) => (c.faceEnrolledAt ?? c.createdAt) >= startOfToday.getTime()
+    );
+    if (todayMatches.length === 1) {
+      return {
+        status: 'single',
+        candidate: contactToCandidate(todayMatches[0], 0.96, 'recent-enrollment'),
+      };
+    }
+    if (todayMatches.length > 1) {
+      return {
+        status: 'ambiguous',
+        candidates: todayMatches
+          .slice(0, 4)
+          .map((c) => contactToCandidate(c, 0.92, 'recent-enrollment')),
+      };
+    }
+    return { status: 'not-found' };
+  }
+
+  return {
+    status: 'single',
+    candidate: contactToCandidate(sorted[0], 0.95, 'recent-enrollment'),
+  };
+}
+
 /**
  * Searches an authenticated user's contact directory by full name, partial name,
- * relationship alias (e.g. "my mother"), or close fuzzy match.
+ * relationship alias (e.g. "my mother"), temporal enrollment ("registered yesterday"),
+ * or close fuzzy match.
  */
 export function searchContactsForCall(
   rawQuery: string,
-  contacts: ContactRecord[]
+  contacts: ContactRecord[],
+  options?: { nowMs?: number }
 ): ContactSearchOutcome {
   const cleanQuery = normalizeQueryText(rawQuery);
   if (!cleanQuery || contacts.length === 0) {
     return { status: 'not-found' };
+  }
+
+  const temporalOutcome = tryTemporalRegistrationMatch(
+    cleanQuery,
+    contacts,
+    options?.nowMs ?? Date.now()
+  );
+  if (temporalOutcome) {
+    return temporalOutcome;
   }
 
   const aliasTerms = RELATIONSHIP_ALIASES[cleanQuery] ?? [cleanQuery];
@@ -130,7 +259,10 @@ export function searchContactsForCall(
     if (cleanName === cleanQuery) {
       bestScore = 1.0;
       matchReason = 'exact-name';
-    } else if (cleanRel && aliasTerms.some((term) => cleanRel === term || cleanRel.includes(term))) {
+    } else if (
+      cleanRel &&
+      aliasTerms.some((term) => cleanRel === term || cleanRel.includes(term))
+    ) {
       bestScore = 0.94;
       matchReason = 'relationship';
     } else if (
@@ -154,14 +286,7 @@ export function searchContactsForCall(
     }
 
     if (bestScore > 0) {
-      scored.push({
-        contactId: contact.id,
-        fullName: contact.fullName,
-        phoneNumber: contact.phoneNumber,
-        relationship: contact.relationship,
-        score: bestScore,
-        matchReason,
-      });
+      scored.push(contactToCandidate(contact, bestScore, matchReason));
     }
   }
 
@@ -184,20 +309,21 @@ export function searchContactsForCall(
 }
 
 export function formatCallableContactsSummary(contacts: ContactRecord[]): string {
-  if (contacts.length === 0) {
-    return 'You have no saved contacts yet. Please add a contact first.';
+  const callable = contacts.filter((c) => Boolean(getPrimaryPhoneForContact(c)));
+  if (callable.length === 0) {
+    return 'You have no contacts with phone numbers saved yet. Connect Google Contacts or register someone first.';
   }
 
   const maxToRead = 6;
-  const items = contacts.slice(0, maxToRead).map((c) =>
+  const items = callable.slice(0, maxToRead).map((c) =>
     c.relationship ? `${c.fullName} (${c.relationship})` : c.fullName
   );
   const extra =
-    contacts.length > maxToRead
-      ? `, and ${contacts.length - maxToRead} more`
+    callable.length > maxToRead
+      ? `, and ${callable.length - maxToRead} more`
       : '';
 
-  return `You can call ${items.join(', ')}${extra}. Say call followed by a name.`;
+  return `You have ${callable.length} callable contacts, including ${items.join(', ')}${extra}. Say call followed by a name.`;
 }
 
 /**

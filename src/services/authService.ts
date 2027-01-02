@@ -5,7 +5,155 @@ const AUTH_DB_NAME = 'sightmate_auth_db';
 const AUTH_DB_VERSION = 1;
 const STORE_USERS = 'users';
 const LOCAL_SESSION_STORAGE_KEY = 'sightmate_local_session_v1';
+const GOOGLE_TOKEN_STORAGE_KEY = 'sightmate_google_oauth_token_v1';
+const GOOGLE_OAUTH_INTENT_KEY = 'sightmate_google_oauth_intent_v1';
 const PBKDF2_ITERATIONS = 120_000;
+
+export const GOOGLE_CONTACTS_READONLY_SCOPE =
+  'https://www.googleapis.com/auth/contacts.readonly';
+
+interface StoredGoogleTokenPayload {
+  userId: string;
+  accessToken: string;
+  expiresAt: number;
+  contactsScopeRequested: boolean;
+}
+
+function readStoredGoogleTokenPayload(
+  userId: string
+): StoredGoogleTokenPayload | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(GOOGLE_TOKEN_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredGoogleTokenPayload>;
+    if (
+      !parsed ||
+      parsed.userId !== userId ||
+      typeof parsed.accessToken !== 'string' ||
+      !parsed.accessToken ||
+      typeof parsed.expiresAt !== 'number' ||
+      Date.now() > parsed.expiresAt
+    ) {
+      return null;
+    }
+    return {
+      userId: parsed.userId,
+      accessToken: parsed.accessToken,
+      expiresAt: parsed.expiresAt,
+      contactsScopeRequested: Boolean(parsed.contactsScopeRequested),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function cacheGoogleProviderToken(
+  userId: string,
+  accessToken: string,
+  contactsScopeRequested = false
+): void {
+  if (typeof window === 'undefined' || !userId || !accessToken) return;
+  try {
+    const existingIntent = window.sessionStorage.getItem(GOOGLE_OAUTH_INTENT_KEY);
+    const hasContactsScope =
+      contactsScopeRequested || existingIntent === 'contacts';
+    const payload: StoredGoogleTokenPayload = {
+      userId,
+      accessToken,
+      // Google OAuth access tokens typically live 60 minutes; expire locally at 55 minutes.
+      expiresAt: Date.now() + 55 * 60 * 1000,
+      contactsScopeRequested: hasContactsScope,
+    };
+    window.sessionStorage.setItem(
+      GOOGLE_TOKEN_STORAGE_KEY,
+      JSON.stringify(payload)
+    );
+    window.sessionStorage.removeItem(GOOGLE_OAUTH_INTENT_KEY);
+  } catch {
+    // Ignore storage restriction errors.
+  }
+}
+
+export function clearGoogleProviderToken(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(GOOGLE_TOKEN_STORAGE_KEY);
+    window.sessionStorage.removeItem(GOOGLE_OAUTH_INTENT_KEY);
+  } catch {
+    // Ignore storage restriction errors.
+  }
+}
+
+export async function getGoogleProviderToken(
+  userId: string
+): Promise<{ accessToken: string; contactsScopeRequested: boolean } | null> {
+  const supabase = getActiveSupabaseClient();
+  if (supabase) {
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.provider_token;
+    if (token && data.session?.user?.id === userId) {
+      cacheGoogleProviderToken(userId, token);
+      return readStoredGoogleTokenPayload(userId);
+    }
+  }
+  const cached = readStoredGoogleTokenPayload(userId);
+  if (!cached) return null;
+  return {
+    accessToken: cached.accessToken,
+    contactsScopeRequested: cached.contactsScopeRequested,
+  };
+}
+
+export async function signInWithGoogle(options?: {
+  includeContactsScope?: boolean;
+  promptConsent?: boolean;
+}): Promise<void> {
+  const supabase = getActiveSupabaseClient();
+  if (!supabase) {
+    throw new Error(
+      'Google Sign-In requires Supabase authentication to be configured.'
+    );
+  }
+
+  const includeContactsScope = Boolean(options?.includeContactsScope);
+  const redirectTo =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : undefined;
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(
+        GOOGLE_OAUTH_INTENT_KEY,
+        includeContactsScope ? 'contacts' : 'auth'
+      );
+    } catch {
+      // Ignore storage restriction errors.
+    }
+  }
+
+  const { error } = await supabase.auth.signInWithOAuth({
+    provider: 'google',
+    options: {
+      redirectTo,
+      scopes: includeContactsScope
+        ? GOOGLE_CONTACTS_READONLY_SCOPE
+        : undefined,
+      queryParams: {
+        access_type: 'offline',
+        ...(options?.promptConsent ? { prompt: 'consent' } : {}),
+      },
+    },
+  });
+
+  if (error) {
+    clearGoogleProviderToken();
+    throw new Error(
+      `Could not start Google authentication: ${error.message}`
+    );
+  }
+}
 
 interface LocalCredentialRecord {
   id: string;
@@ -387,6 +535,7 @@ export async function loginUser(input: {
 }
 
 export async function logoutUser(): Promise<void> {
+  clearGoogleProviderToken();
   const supabase = getActiveSupabaseClient();
   if (supabase) {
     await supabase.auth.signOut();
@@ -397,21 +546,46 @@ export async function logoutUser(): Promise<void> {
 export async function getCurrentAuthUser(): Promise<AuthUser | null> {
   const supabase = getActiveSupabaseClient();
   if (supabase) {
-    const { data, error } = await supabase.auth.getUser();
+    const [{ data, error }, { data: sessionData }] = await Promise.all([
+      supabase.auth.getUser(),
+      supabase.auth.getSession(),
+    ]);
     if (error || !data.user) {
       return null;
     }
+
+    if (sessionData.session?.provider_token) {
+      cacheGoogleProviderToken(data.user.id, sessionData.session.provider_token);
+    }
+
     const email = data.user.email ?? '';
+    const meta = (data.user.user_metadata ?? {}) as Record<string, unknown>;
     const displayName =
-      (data.user.user_metadata?.display_name as string | undefined) ||
+      (meta.display_name as string | undefined) ||
+      (meta.full_name as string | undefined) ||
+      (meta.name as string | undefined) ||
       email.split('@')[0] ||
       'User';
+    const avatarUrl =
+      (meta.avatar_url as string | undefined) ||
+      (meta.picture as string | undefined);
+    const appProvider = data.user.app_metadata?.provider as string | undefined;
+    const authMethod: AuthUser['authMethod'] =
+      appProvider === 'google' ? 'google' : 'email';
+
+    // Keep public.profiles updated seamlessly after OAuth redirect.
+    void supabase.from('profiles').upsert({
+      id: data.user.id,
+      display_name: displayName,
+    });
 
     return {
       id: data.user.id,
       email,
       displayName,
       provider: 'supabase',
+      authMethod,
+      avatarUrl,
       createdAt: Date.parse(data.user.created_at) || Date.now(),
     };
   }
@@ -424,6 +598,7 @@ export async function getCurrentAuthUser(): Promise<AuthUser | null> {
     email: localSession.email,
     displayName: localSession.displayName,
     provider: 'local',
+    authMethod: 'local',
     createdAt: localSession.createdAt,
   };
 }

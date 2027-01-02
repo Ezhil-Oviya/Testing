@@ -38,6 +38,7 @@ export interface UseSpeechRecognitionOptions {
   userId?: string | null;
   audioSettings: AudioSettings;
   pauseWakeWord?: boolean;
+  isSpeaking?: boolean;
   onFinalTranscript?: (transcript: string) => void;
   onStatusAnnouncement?: (text: string, speakAloud?: boolean) => void;
 }
@@ -61,6 +62,8 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions) {
   const beepAbortRef = useRef<AbortController | null>(null);
   const wakeResumeTimerRef = useRef<number | null>(null);
   const wakeEngineRef = useRef<KuralWakeWordEngine | null>(null);
+  const pendingFollowUpRef = useRef(false);
+  const wasSpeakingRef = useRef(false);
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
@@ -177,12 +180,50 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions) {
 
   const stopListening = useCallback(() => {
     startSeqRef.current += 1;
+    pendingFollowUpRef.current = false;
     abortPendingBeep();
     speechRecognitionService.stop();
     setIsPreparing(false);
     setIsListening(false);
     setAssistantState('IDLE');
   }, [abortPendingBeep]);
+
+  const scheduleFollowUpListen = useCallback(() => {
+    pendingFollowUpRef.current = true;
+  }, []);
+
+  const cancelFollowUpListen = useCallback(() => {
+    pendingFollowUpRef.current = false;
+  }, []);
+
+  // Automatically open mic after assistant finishes asking a conversational question.
+  useEffect(() => {
+    const speaking = Boolean(options.isSpeaking);
+    const endedSpeaking = wasSpeakingRef.current && !speaking;
+    wasSpeakingRef.current = speaking;
+
+    if (!pendingFollowUpRef.current || speaking || isListening || isPreparing) {
+      return undefined;
+    }
+
+    // If speech just finished, open the mic promptly; otherwise wait briefly for TTS onstart.
+    const delayMs = endedSpeaking ? 260 : 950;
+    const timer = window.setTimeout(() => {
+      if (!pendingFollowUpRef.current) return;
+      pendingFollowUpRef.current = false;
+      if (supported) {
+        startListening();
+      }
+    }, delayMs);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    isListening,
+    isPreparing,
+    options.isSpeaking,
+    startListening,
+    supported,
+  ]);
 
   // Load saved offline acoustic templates for current user.
   useEffect(() => {
@@ -427,5 +468,7 @@ export function useSpeechRecognition(options: UseSpeechRecognitionOptions) {
     clearError: () => setError(null),
     startListening,
     stopListening,
+    scheduleFollowUpListen,
+    cancelFollowUpListen,
   };
 }

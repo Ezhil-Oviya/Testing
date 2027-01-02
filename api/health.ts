@@ -48,12 +48,18 @@ export default async function handler(
       });
       supabaseAuthReachable = authRes.ok;
 
-      const tables = ['profiles', 'contacts', 'contact_biometrics'];
+      const tables = [
+        'profiles',
+        'contacts',
+        'contact_biometrics',
+        'google_sync_metadata',
+        'user_preferences',
+      ];
       const results: Record<string, boolean> = {};
       await Promise.all(
         tables.map(async (table) => {
           const r = await fetch(
-            `${supabase.url}/rest/v1/${table}?select=id&limit=1`,
+            `${supabase.url}/rest/v1/${table}?select=*&limit=0`,
             {
               headers: {
                 apikey: supabase.key,

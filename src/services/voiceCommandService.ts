@@ -7,11 +7,23 @@ export type VoiceCommandIntent =
   | { type: 'START_FACE_REGISTRATION' }
   | { type: 'CANCEL_FACE_REGISTRATION' }
   | { type: 'PROVIDE_PERSON_NAME'; name: string }
+  | { type: 'SYNC_GOOGLE_CONTACTS' }
+  | { type: 'CONNECT_GOOGLE_CONTACTS' }
+  | { type: 'LIST_REGISTERED_PEOPLE' }
+  | { type: 'COUNT_REGISTERED_PEOPLE' }
+  | { type: 'CHECK_RECOGNISES_PERSON'; query: string }
+  | { type: 'REMOVE_FACE_PROFILE'; query: string }
+  | { type: 'UPDATE_CONTACT_DETAILS'; query: string }
   | { type: 'CALL_CONTACT'; query: string }
+  | { type: 'CALL_LAST_RECOGNIZED' }
   | { type: 'LIST_CALLABLE_CONTACTS' }
   | { type: 'CONFIRM_CALL' }
   | { type: 'CANCEL_CALL' }
-  | { type: 'SELECT_CALL_CANDIDATE'; selection: string; indexHint?: number };
+  | { type: 'SELECT_CALL_CANDIDATE'; selection: string; indexHint?: number }
+  | { type: 'START_CAMERA' }
+  | { type: 'STOP_CAMERA' }
+  | { type: 'DESCRIBE_SURROUNDINGS' }
+  | { type: 'SIGN_OUT' };
 
 const NEGATION_OR_QUESTION_PREFIXES = [
   "don't",
@@ -43,14 +55,60 @@ const REGISTER_PERSON_PHRASES = [
   'register familiar person',
   'register a familiar person',
   'register new person',
+  'register someone',
+  'register a person',
   'add a new contact',
   'add new contact',
+  'enrol a new person',
+  'enroll a new person',
 ];
 
 const CANCEL_REGISTER_PHRASES = [
   'cancel registration',
   'stop registration',
   'exit registration',
+  'cancel face registration',
+];
+
+const SYNC_GOOGLE_PHRASES = [
+  'sync contacts',
+  'sync my contacts',
+  'sync google contacts',
+  'sync my google contacts',
+  'synchronise contacts',
+  'synchronise my contacts',
+  'synchronise google contacts',
+  'synchronise my google contacts',
+  'synchronize contacts',
+  'synchronize my contacts',
+  'synchronize google contacts',
+  'synchronize my google contacts',
+  'refresh contacts',
+  'refresh google contacts',
+  'refresh my google contacts',
+];
+
+const CONNECT_GOOGLE_PHRASES = [
+  'connect google contacts',
+  'authorise google contacts',
+  'authorize google contacts',
+  'grant google contacts access',
+];
+
+const LIST_REGISTERED_PHRASES = [
+  'show me my registered contacts',
+  'show my registered contacts',
+  'list registered contacts',
+  'show registered faces',
+  'who have i registered',
+  'who is registered',
+];
+
+const COUNT_REGISTERED_PHRASES = [
+  'how many people have i registered',
+  'how many faces have i registered',
+  'how many contacts are registered',
+  'count registered people',
 ];
 
 const LIST_CONTACTS_PHRASES = [
@@ -99,6 +157,17 @@ const REJECT_CALL_PHRASES = [
   ...CANCEL_CALL_PHRASES,
 ];
 
+const START_CAMERA_PHRASES = ['start camera', 'open camera', 'turn on camera'];
+const STOP_CAMERA_PHRASES = ['stop camera', 'close camera', 'turn off camera'];
+const DESCRIBE_PHRASES = [
+  'describe surroundings',
+  'describe my surroundings',
+  'what is around me',
+  'what is in front of me',
+  'describe the scene',
+];
+const SIGN_OUT_PHRASES = ['sign out', 'log out', 'logout'];
+
 function normalizeTranscript(raw: string): string {
   return raw
     .toLowerCase()
@@ -123,7 +192,7 @@ function matchesExactCommand(
   }
 
   const wordCount = normalized.split(' ').length;
-  if (wordCount > 8) {
+  if (wordCount > 10) {
     return false;
   }
 
@@ -132,6 +201,8 @@ function matchesExactCommand(
     return (
       normalized === cleanPhrase ||
       normalized === `please ${cleanPhrase}` ||
+      normalized === `can you ${cleanPhrase}` ||
+      normalized === `could you ${cleanPhrase}` ||
       normalized === `sightmate ${cleanPhrase}`
     );
   });
@@ -156,7 +227,7 @@ export function extractNameFromSpeech(rawTranscript: string): string {
 
   const patterns = [
     /(?:the person['’]?s name is|person['’]?s name is|their name is|his name is|her name is|my name is|name is)\s+([a-zA-Z][a-zA-Z\s'-]{0,40})/i,
-    /^(?:call (?:him|her|them)|save as|register as)\s+([a-zA-Z][a-zA-Z\s'-]{0,40})/i,
+    /^(?:call (?:him|her|them)|save as|register as|this is|it is|i am registering|registering)\s+([a-zA-Z][a-zA-Z\s'-]{0,40})/i,
   ];
 
   for (const regex of patterns) {
@@ -185,7 +256,6 @@ function extractCallTarget(normalized: string): string | null {
     return null;
   }
 
-  // Strip optional polite wrapper before matching "call <target>"
   const stripped = normalized
     .replace(/^(?:please|can you|could you|hey|hi)\s+/i, '')
     .trim();
@@ -196,18 +266,30 @@ function extractCallTarget(normalized: string): string | null {
   const target = callMatch[1]
     .replace(/^(?:up|on the phone)\s+/i, '')
     .trim();
-  if (!target || target === 'him' || target === 'her' || target === 'them') {
-    return null;
-  }
+  if (!target) return null;
   return target;
 }
 
 function extractDisambiguationIndex(normalized: string): number | undefined {
-  if (/\b(?:first|1st|one|1)\b/.test(normalized)) return 0;
-  if (/\b(?:second|2nd|two|2)\b/.test(normalized)) return 1;
-  if (/\b(?:third|3rd|three|3)\b/.test(normalized)) return 2;
-  if (/\b(?:fourth|4th|four|4)\b/.test(normalized)) return 3;
+  if (/\b(?:first|1st)\b/.test(normalized)) return 0;
+  if (/\b(?:second|2nd)\b/.test(normalized)) return 1;
+  if (/\b(?:third|3rd)\b/.test(normalized)) return 2;
+  if (/\b(?:fourth|4th)\b/.test(normalized)) return 3;
+  if (/\b(?:one|1)\b/.test(normalized)) return 0;
+  if (/\b(?:two|2)\b/.test(normalized)) return 1;
+  if (/\b(?:three|3)\b/.test(normalized)) return 2;
+  if (/\b(?:four|4)\b/.test(normalized)) return 3;
   return undefined;
+}
+
+function cleanTargetQuery(raw: string): string {
+  return raw
+    .replace(/^(?:for|the|my)\s+/i, '')
+    .replace(/\b(?:face profile|facial profile|profile|contact details|details|contact)\b/gi, '')
+    .replace(/'s\b/gi, '')
+    .replace(/\s+s\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export function parseVoiceCommand(
@@ -270,19 +352,96 @@ export function parseVoiceCommand(
     return { type: 'DEACTIVATE_WALK_MODE' };
   }
 
-  // 5. Contact listing & voice calling.
+  // 5. Google Contacts sync & management commands.
+  if (matchesExactCommand(normalized, CONNECT_GOOGLE_PHRASES)) {
+    return { type: 'CONNECT_GOOGLE_CONTACTS' };
+  }
+
+  if (matchesExactCommand(normalized, SYNC_GOOGLE_PHRASES)) {
+    return { type: 'SYNC_GOOGLE_CONTACTS' };
+  }
+
+  if (matchesExactCommand(normalized, COUNT_REGISTERED_PHRASES)) {
+    return { type: 'COUNT_REGISTERED_PEOPLE' };
+  }
+
+  if (matchesExactCommand(normalized, LIST_REGISTERED_PHRASES)) {
+    return { type: 'LIST_REGISTERED_PEOPLE' };
+  }
+
+  const recogniseMatch =
+    /^(?:do you recognise|do you recognize|is)\s+(.+?)(?:\s+registered|\s+in my contacts|\s+enrolled)?$/.exec(
+      normalized
+    );
+  if (recogniseMatch?.[1] && !normalized.startsWith('is there')) {
+    const target = cleanTargetQuery(recogniseMatch[1]);
+    if (target) {
+      return { type: 'CHECK_RECOGNISES_PERSON', query: target };
+    }
+  }
+
+  const removeFaceMatch =
+    /^(?:remove|delete|forget|clear)\s+(.+?)\s+(?:face profile|facial profile|face|profile)$/.exec(
+      normalized
+    );
+  if (removeFaceMatch?.[1]) {
+    const target = cleanTargetQuery(removeFaceMatch[1]);
+    if (target) {
+      return { type: 'REMOVE_FACE_PROFILE', query: target };
+    }
+  }
+
+  const updateMatch =
+    /^(?:update|edit|change)\s+(.+?)(?:\s+contact details|\s+details|\s+phone number|\s+contact)?$/.exec(
+      normalized
+    );
+  if (
+    updateMatch?.[1] &&
+    (normalized.includes('contact') || normalized.includes('detail') || normalized.includes('phone'))
+  ) {
+    const target = cleanTargetQuery(updateMatch[1]);
+    if (target) {
+      return { type: 'UPDATE_CONTACT_DETAILS', query: target };
+    }
+  }
+
+  // 6. Contact listing & voice calling.
   if (matchesExactCommand(normalized, LIST_CONTACTS_PHRASES)) {
     return { type: 'LIST_CALLABLE_CONTACTS' };
   }
 
   const callTarget = extractCallTarget(normalized);
   if (callTarget) {
+    if (
+      callTarget === 'him' ||
+      callTarget === 'her' ||
+      callTarget === 'them' ||
+      callTarget === 'that person'
+    ) {
+      return { type: 'CALL_LAST_RECOGNIZED' };
+    }
     return { type: 'CALL_CONTACT', query: callTarget };
   }
 
-  // 6. Face registration.
+  // 7. Face registration & device shortcuts.
   if (matchesExactCommand(normalized, REGISTER_PERSON_PHRASES)) {
     return { type: 'START_FACE_REGISTRATION' };
+  }
+
+  if (matchesExactCommand(normalized, START_CAMERA_PHRASES)) {
+    return { type: 'START_CAMERA' };
+  }
+
+  if (matchesExactCommand(normalized, STOP_CAMERA_PHRASES)) {
+    return { type: 'STOP_CAMERA' };
+  }
+
+  if (matchesExactCommand(normalized, DESCRIBE_PHRASES)) {
+    return { type: 'DESCRIBE_SURROUNDINGS' };
+  }
+
+  if (matchesExactCommand(normalized, SIGN_OUT_PHRASES)) {
+    return { type: 'SIGN_OUT' };
   }
 
   if (registrationState === 'NAMING') {

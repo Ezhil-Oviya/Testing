@@ -8,9 +8,10 @@ export interface CallCandidate {
   contactId: string;
   fullName: string;
   phoneNumber: string;
+  phoneNumbers?: string[];
   relationship?: string;
   score: number;
-  matchReason: 'exact-name' | 'partial-name' | 'relationship' | 'fuzzy-name';
+  matchReason: 'exact-name' | 'partial-name' | 'relationship' | 'fuzzy-name' | 'recent-enrollment';
 }
 
 export interface PendingCallState {

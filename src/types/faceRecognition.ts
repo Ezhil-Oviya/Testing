@@ -31,6 +31,7 @@ export interface FaceQualityReport {
   sharpnessOk: boolean;
   meanLuma: number;
   sharpness: number;
+  qualityScore: number;
 }
 
 export interface FaceRecognitionMatch {

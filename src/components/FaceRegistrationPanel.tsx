@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
   Edit3,
   Lock,
+  Mic,
   Phone,
   RefreshCw,
   ShieldCheck,
@@ -11,7 +13,11 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
-import type { ContactInput, ContactRecord } from '../types/contact';
+import type {
+  ContactInput,
+  ContactRecord,
+  GoogleSyncMetadata,
+} from '../types/contact';
 import type {
   FaceQualityReport,
   FaceRecognitionMatch,
@@ -22,6 +28,10 @@ interface FaceRegistrationPanelProps {
   userId: string | null;
   contacts: ContactRecord[];
   contactsError: string | null;
+  syncMetadata?: GoogleSyncMetadata | null;
+  syncingGoogle?: boolean;
+  googleContactsAuthorized?: boolean;
+  isSupabaseBackend?: boolean;
   regState: FaceRegistrationState;
   requiredSamples: number;
   samplesCollected: number;
@@ -48,8 +58,11 @@ interface FaceRegistrationPanelProps {
   onStartEnrollment: (opts?: {
     contact?: ContactRecord;
     draft?: ContactInput;
+    viaVoice?: boolean;
   }) => void;
   onCancelEnrollment: () => void;
+  onSyncGoogleContacts?: () => Promise<unknown>;
+  onConnectGoogleContacts?: () => Promise<unknown>;
   onSubmitPostCaptureDetails: (details: {
     fullName: string;
     phoneNumber: string;
@@ -70,6 +83,10 @@ export const FaceRegistrationPanel: React.FC<FaceRegistrationPanelProps> = ({
   userId,
   contacts,
   contactsError,
+  syncMetadata,
+  syncingGoogle = false,
+  googleContactsAuthorized = false,
+  isSupabaseBackend = false,
   regState,
   requiredSamples,
   samplesCollected,
@@ -95,6 +112,8 @@ export const FaceRegistrationPanel: React.FC<FaceRegistrationPanelProps> = ({
   onSaveContactOnly,
   onStartEnrollment,
   onCancelEnrollment,
+  onSyncGoogleContacts,
+  onConnectGoogleContacts,
   onSubmitPostCaptureDetails,
   onUpdateContact,
   onDeleteContact,
@@ -282,129 +301,86 @@ export const FaceRegistrationPanel: React.FC<FaceRegistrationPanelProps> = ({
             )}
           </div>
 
-          {/* Add Contact & Facial Enrollment Form */}
+          {/* Voice-First Actions: Hands-Free Face Enrollment & Google Contacts Sync */}
           <div className="mb-5 space-y-3 rounded-xl border border-[#E3DBD0] bg-[#FAF7F2] p-4">
-            <h3 className="text-lg font-semibold text-[#252322]">
-              Add Contact &amp; Optional Face Profile
-            </h3>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <label
-                  htmlFor="contact-full-name"
-                  className="mb-1 block text-sm font-semibold text-[#252322]"
-                >
-                  Full name *
-                </label>
-                <input
-                  id="contact-full-name"
-                  type="text"
-                  value={newFullName}
-                  onChange={(e) => setNewFullName(e.target.value)}
-                  placeholder="Example: Rahul Kumar"
-                  className="w-full rounded-xl border border-[#D8CFC4] bg-white px-3.5 py-2.5 text-base text-[#252322] focus:border-[#4B2E24]"
-                />
+                <h3 className="text-lg font-semibold text-[#252322]">
+                  Voice-First Contact &amp; Face Enrollment
+                </h3>
+                <p className="text-sm text-[#5C5753]">
+                  Say <strong>“Kural, register a new person”</strong> or{' '}
+                  <strong>“Kural, sync Google Contacts”</strong>, or use the
+                  accessible shortcuts below.
+                </p>
               </div>
-
-              <div>
-                <label
-                  htmlFor="contact-phone-number"
-                  className="mb-1 block text-sm font-semibold text-[#252322]"
-                >
-                  Phone number *
-                </label>
-                <input
-                  id="contact-phone-number"
-                  type="tel"
-                  value={newPhone}
-                  onChange={(e) => setNewPhone(e.target.value)}
-                  placeholder="Example: +91 9876543210"
-                  className="w-full rounded-xl border border-[#D8CFC4] bg-white px-3.5 py-2.5 text-base text-[#252322] focus:border-[#4B2E24]"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="contact-relationship"
-                  className="mb-1 block text-sm font-semibold text-[#252322]"
-                >
-                  Relationship (optional)
-                </label>
-                <input
-                  id="contact-relationship"
-                  type="text"
-                  value={newRelationship}
-                  onChange={(e) => setNewRelationship(e.target.value)}
-                  placeholder="Example: friend, mother, sister"
-                  className="w-full rounded-xl border border-[#D8CFC4] bg-white px-3.5 py-2.5 text-base text-[#252322] focus:border-[#4B2E24]"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="contact-notes"
-                  className="mb-1 block text-sm font-semibold text-[#252322]"
-                >
-                  Identifying notes (optional)
-                </label>
-                <input
-                  id="contact-notes"
-                  type="text"
-                  value={newNotes}
-                  onChange={(e) => setNewNotes(e.target.value)}
-                  placeholder="Example: College roommate"
-                  className="w-full rounded-xl border border-[#D8CFC4] bg-white px-3.5 py-2.5 text-base text-[#252322] focus:border-[#4B2E24]"
-                />
-              </div>
+              {syncMetadata?.lastSyncedAt && (
+                <span className="rounded-lg border border-[#E3DBD0] bg-white px-2.5 py-1 text-xs font-medium text-[#5C5753]">
+                  Last synced:{' '}
+                  {new Date(syncMetadata.lastSyncedAt).toLocaleString()}
+                </span>
+              )}
             </div>
 
-            <label
-              htmlFor="face-consent-checkbox"
-              className="flex min-h-12 cursor-pointer items-start gap-3 rounded-lg border border-[#E3DBD0] bg-white p-3 text-sm font-normal leading-relaxed text-[#252322]"
-            >
-              <input
-                id="face-consent-checkbox"
-                type="checkbox"
-                checked={consentConfirmed}
-                onChange={(e) => onConsentChange(e.target.checked)}
-                className="mt-0.5 h-5 w-5 shrink-0 accent-[#4B2E24]"
-              />
-              <span>
-                I confirm that this person has given explicit informed consent
-                to encrypt and store their facial embeddings for recognition.
-              </span>
-            </label>
-
-            {regState === 'IDLE' ||
-            regState === 'COMPLETE' ||
-            regState === 'ERROR' ? (
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {regState === 'IDLE' ||
+              regState === 'COMPLETE' ||
+              regState === 'ERROR' ? (
                 <button
                   type="button"
-                  onClick={() => void handleCreateContact(true)}
+                  onClick={() => onStartEnrollment({ viaVoice: true })}
                   className="inline-flex min-h-13 items-center justify-center gap-2 rounded-xl bg-[#4B2E24] px-4 py-3 text-base font-semibold text-white shadow-sm hover:bg-[#5E3B2E]"
                 >
-                  <UserPlus className="h-5 w-5 shrink-0" aria-hidden="true" />
-                  <span>Save &amp; Enroll Face ({requiredSamples} samples)</span>
+                  <Mic className="h-5 w-5 shrink-0" aria-hidden="true" />
+                  <span>Start Voice-Guided Face Registration</span>
                 </button>
+              ) : (
                 <button
                   type="button"
-                  onClick={() => void handleCreateContact(false)}
-                  className="inline-flex min-h-13 items-center justify-center gap-2 rounded-xl border border-[#D8CFC4] bg-white px-4 py-3 text-base font-semibold text-[#252322] hover:border-[#4B2E24]"
+                  onClick={onCancelEnrollment}
+                  className="inline-flex min-h-13 items-center justify-center gap-2.5 rounded-xl border border-[#252322] bg-[#362019] px-5 py-3 text-base font-semibold text-white hover:bg-[#4B2E24]"
                 >
-                  <span>Save Contact Only</span>
+                  <XCircle className="h-5 w-5 shrink-0" aria-hidden="true" />
+                  <span>Cancel Face Enrollment</span>
                 </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={onCancelEnrollment}
-                className="inline-flex min-h-13 w-full items-center justify-center gap-2.5 rounded-xl border border-[#252322] bg-[#362019] px-5 py-3 text-base font-semibold text-white hover:bg-[#4B2E24]"
-              >
-                <XCircle className="h-5 w-5 shrink-0" aria-hidden="true" />
-                <span>Cancel Face Enrollment</span>
-              </button>
-            )}
+              )}
+
+              {isSupabaseBackend &&
+                (googleContactsAuthorized && onSyncGoogleContacts ? (
+                  <button
+                    type="button"
+                    disabled={syncingGoogle}
+                    onClick={() => void onSyncGoogleContacts()}
+                    className="inline-flex min-h-13 items-center justify-center gap-2 rounded-xl border border-[#4B2E24] bg-white px-4 py-3 text-base font-semibold text-[#4B2E24] hover:bg-[#E9E0D2] disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`h-5 w-5 shrink-0 ${
+                        syncingGoogle ? 'animate-spin' : ''
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {syncingGoogle
+                        ? 'Syncing Google Contacts…'
+                        : 'Sync Google Contacts'}
+                    </span>
+                  </button>
+                ) : (
+                  onConnectGoogleContacts && (
+                    <button
+                      type="button"
+                      onClick={() => void onConnectGoogleContacts()}
+                      className="inline-flex min-h-13 items-center justify-center gap-2 rounded-xl border border-[#4B2E24] bg-white px-4 py-3 text-base font-semibold text-[#4B2E24] hover:bg-[#E9E0D2]"
+                    >
+                      <RefreshCw
+                        className="h-5 w-5 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span>Authorise Google Contacts</span>
+                    </button>
+                  )
+                ))}
+            </div>
 
             {(isBusy || regState === 'NAMING' || regState === 'COMPLETE') && (
               <div className="space-y-2 rounded-lg border border-[#4B2E24] bg-[#4B2E24] p-3.5 text-white">
@@ -423,9 +399,8 @@ export const FaceRegistrationPanel: React.FC<FaceRegistrationPanelProps> = ({
                 {lastQuality && regState === 'CAPTURING' && (
                   <p className="text-xs text-[#E9E0D2]">
                     Quality — Frontal: {lastQuality.frontalOk ? 'OK' : 'Adjust'} |
-                    Lighting: {lastQuality.lightingOk ? 'OK' : 'Adjust'} (luma{' '}
-                    {lastQuality.meanLuma}) | Sharpness:{' '}
-                    {lastQuality.sharpnessOk ? 'OK' : 'Hold steady'} (
+                    Exposure: {lastQuality.lightingOk ? 'OK' : 'Adjust'} |
+                    Sharpness: {lastQuality.sharpnessOk ? 'OK' : 'Hold steady'} (
                     {lastQuality.sharpness})
                   </p>
                 )}
@@ -438,7 +413,7 @@ export const FaceRegistrationPanel: React.FC<FaceRegistrationPanelProps> = ({
                 className="space-y-3 rounded-xl border border-[#E3DBD0] bg-white p-3.5"
               >
                 <p className="text-sm font-semibold text-[#252322]">
-                  Complete contact details for the captured face:
+                  Speak the name to Assistant or optionally enter details below:
                 </p>
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                   <input
@@ -486,6 +461,122 @@ export const FaceRegistrationPanel: React.FC<FaceRegistrationPanelProps> = ({
                 </button>
               </form>
             )}
+
+            {/* Optional manual contact form kept collapsed so the interface stays voice-first */}
+            <details className="rounded-xl border border-[#E3DBD0] bg-white p-3.5">
+              <summary className="flex cursor-pointer items-center justify-between text-sm font-semibold text-[#4B2E24]">
+                <span>Optional: Add or edit a contact manually</span>
+                <ChevronDown className="h-4 w-4" aria-hidden="true" />
+              </summary>
+
+              <div className="mt-4 space-y-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor="contact-full-name"
+                      className="mb-1 block text-sm font-semibold text-[#252322]"
+                    >
+                      Full name *
+                    </label>
+                    <input
+                      id="contact-full-name"
+                      type="text"
+                      value={newFullName}
+                      onChange={(e) => setNewFullName(e.target.value)}
+                      placeholder="Example: Rahul Kumar"
+                      className="w-full rounded-xl border border-[#D8CFC4] bg-white px-3.5 py-2.5 text-base text-[#252322] focus:border-[#4B2E24]"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="contact-phone-number"
+                      className="mb-1 block text-sm font-semibold text-[#252322]"
+                    >
+                      Phone number *
+                    </label>
+                    <input
+                      id="contact-phone-number"
+                      type="tel"
+                      value={newPhone}
+                      onChange={(e) => setNewPhone(e.target.value)}
+                      placeholder="Example: +91 9876543210"
+                      className="w-full rounded-xl border border-[#D8CFC4] bg-white px-3.5 py-2.5 text-base text-[#252322] focus:border-[#4B2E24]"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="contact-relationship"
+                      className="mb-1 block text-sm font-semibold text-[#252322]"
+                    >
+                      Relationship (optional)
+                    </label>
+                    <input
+                      id="contact-relationship"
+                      type="text"
+                      value={newRelationship}
+                      onChange={(e) => setNewRelationship(e.target.value)}
+                      placeholder="Example: friend, mother, sister"
+                      className="w-full rounded-xl border border-[#D8CFC4] bg-white px-3.5 py-2.5 text-base text-[#252322] focus:border-[#4B2E24]"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="contact-notes"
+                      className="mb-1 block text-sm font-semibold text-[#252322]"
+                    >
+                      Identifying notes (optional)
+                    </label>
+                    <input
+                      id="contact-notes"
+                      type="text"
+                      value={newNotes}
+                      onChange={(e) => setNewNotes(e.target.value)}
+                      placeholder="Example: College roommate"
+                      className="w-full rounded-xl border border-[#D8CFC4] bg-white px-3.5 py-2.5 text-base text-[#252322] focus:border-[#4B2E24]"
+                    />
+                  </div>
+                </div>
+
+                <label
+                  htmlFor="face-consent-checkbox"
+                  className="flex min-h-12 cursor-pointer items-start gap-3 rounded-lg border border-[#E3DBD0] bg-[#FAF7F2] p-3 text-sm font-normal leading-relaxed text-[#252322]"
+                >
+                  <input
+                    id="face-consent-checkbox"
+                    type="checkbox"
+                    checked={consentConfirmed}
+                    onChange={(e) => onConsentChange(e.target.checked)}
+                    className="mt-0.5 h-5 w-5 shrink-0 accent-[#4B2E24]"
+                  />
+                  <span>
+                    I confirm that this person has given explicit informed
+                    consent to encrypt and store their facial embeddings for
+                    recognition.
+                  </span>
+                </label>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleCreateContact(true)}
+                    className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl bg-[#4B2E24] px-4 py-2.5 text-base font-semibold text-white shadow-sm hover:bg-[#5E3B2E]"
+                  >
+                    <UserPlus className="h-5 w-5 shrink-0" aria-hidden="true" />
+                    <span>Save &amp; Enroll Face ({requiredSamples} samples)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCreateContact(false)}
+                    className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl border border-[#D8CFC4] bg-[#FAF7F2] px-4 py-2.5 text-base font-semibold text-[#252322] hover:border-[#4B2E24]"
+                  >
+                    <span>Save Contact Only</span>
+                  </button>
+                </div>
+              </div>
+            </details>
 
             {(formError || error || contactsError) && (
               <p
@@ -564,6 +655,11 @@ export const FaceRegistrationPanel: React.FC<FaceRegistrationPanelProps> = ({
                                 {contact.relationship}
                               </span>
                             )}
+                            <span className="rounded-full border border-[#E3DBD0] bg-white px-2.5 py-0.5 text-xs font-medium text-[#5C5753]">
+                              {contact.contactSource === 'google'
+                                ? 'Google Contacts'
+                                : 'SightMate'}
+                            </span>
                             <span
                               className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
                                 contact.hasFacialProfile
@@ -577,8 +673,22 @@ export const FaceRegistrationPanel: React.FC<FaceRegistrationPanelProps> = ({
                             </span>
                           </div>
                           <p className="mt-1 tabular-nums text-sm font-medium text-[#252322]">
-                            {contact.phoneNumber}
+                            {contact.phoneNumbers && contact.phoneNumbers.length > 0
+                              ? contact.phoneNumbers
+                                  .map((p) =>
+                                    p.label ? `${p.value} (${p.label})` : p.value
+                                  )
+                                  .join(' • ')
+                              : contact.phoneNumber || 'No phone number'}
                           </p>
+                          {contact.emailAddresses &&
+                            contact.emailAddresses.length > 0 && (
+                              <p className="mt-0.5 text-xs text-[#5C5753]">
+                                {contact.emailAddresses
+                                  .map((e) => e.value)
+                                  .join(' • ')}
+                              </p>
+                            )}
                           {contact.notes && (
                             <p className="mt-0.5 text-xs text-[#5C5753]">
                               {contact.notes}
@@ -652,7 +762,7 @@ export const FaceRegistrationPanel: React.FC<FaceRegistrationPanelProps> = ({
                         <form
                           onSubmit={(e) => {
                             e.preventDefault();
-                            if (!editName.trim() || !editPhone.trim()) return;
+                            if (!editName.trim()) return;
                             void onUpdateContact(contact.id, {
                               fullName: editName.trim(),
                               phoneNumber: editPhone.trim(),
@@ -672,9 +782,9 @@ export const FaceRegistrationPanel: React.FC<FaceRegistrationPanelProps> = ({
                           />
                           <input
                             type="tel"
-                            required
                             value={editPhone}
                             onChange={(e) => setEditPhone(e.target.value)}
+                            placeholder="Phone number (optional)"
                             aria-label={`Edit phone for ${contact.fullName}`}
                             className="rounded-lg border border-[#D8CFC4] bg-white px-3 py-2 text-base text-[#252322]"
                           />

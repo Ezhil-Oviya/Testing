@@ -60,17 +60,38 @@ export function resolveSupabaseEnv(env) {
   return { url, key, projectRef };
 }
 
+async function fetchWithRetry(url, init, retries = 2) {
+  let lastErr;
+  for (let i = 0; i <= retries; i++) {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      lastErr = err;
+      if (i < retries) {
+        await new Promise((r) => setTimeout(r, 400 * (i + 1)));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 export async function checkSupabaseLive(supabase) {
-  const authRes = await fetch(`${supabase.url}/auth/v1/settings`, {
+  const authRes = await fetchWithRetry(`${supabase.url}/auth/v1/settings`, {
     headers: { apikey: supabase.key },
   });
 
-  const tables = ['profiles', 'contacts', 'contact_biometrics'];
+  const tables = [
+    'profiles',
+    'contacts',
+    'contact_biometrics',
+    'google_sync_metadata',
+    'user_preferences',
+  ];
   const tableStatus = {};
 
   for (const table of tables) {
-    const res = await fetch(
-      `${supabase.url}/rest/v1/${table}?select=id&limit=1`,
+    const res = await fetchWithRetry(
+      `${supabase.url}/rest/v1/${table}?select=*&limit=0`,
       {
         headers: {
           apikey: supabase.key,

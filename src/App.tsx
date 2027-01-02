@@ -4,8 +4,12 @@ import {
   Download,
   Footprints,
   Mic,
+  Phone,
+  RefreshCw,
+  UserPlus,
   Wifi,
   WifiOff,
+  XCircle,
 } from 'lucide-react';
 import { AudioControls } from './components/AudioControls';
 import { AuthPanel } from './components/AuthPanel';
@@ -14,6 +18,7 @@ import { CameraView } from './components/CameraView';
 import { ChatInterface } from './components/ChatInterface';
 import { FaceDetectionPanel } from './components/FaceDetectionPanel';
 import { FaceRegistrationPanel } from './components/FaceRegistrationPanel';
+import { HomePage } from './components/HomePage';
 import { ObjectDetectionPanel } from './components/ObjectDetectionPanel';
 import { SceneDescription } from './components/SceneDescription';
 import { VoiceControls } from './components/VoiceControls';
@@ -25,20 +30,39 @@ import { useFaceRegistration } from './hooks/useFaceRegistration';
 import { useSpeechRecognition } from './hooks/useSpeechRecognition';
 import { useTextToSpeech } from './hooks/useTextToSpeech';
 import {
+  type AssistantDialogContext,
+  IDLE_CONVERSATION_CONTEXT,
+  interpretYesNo,
+  isConversationExpired,
+  parseContactDetailUpdate,
+  parseSpokenPhoneNumber,
+  resolveCandidateFromSpeech,
+  searchContactsForRegistration,
+} from './services/assistantConversationEngine';
+import {
   formatCallableContactsSummary,
+  getPrimaryPhoneForContact,
   openDevicePhoneDialer,
   sanitizeAndValidatePhoneNumber,
   searchContactsForCall,
 } from './services/callingService';
+import {
+  loadUserPreferences,
+  saveUserPreferences,
+} from './services/contactDatabaseService';
 import { buildScopedConversationHistory } from './services/conversationService';
 import { detectFacesInImage } from './services/faceDetectionService';
 import {
   DEFAULT_RECOGNITION_THRESHOLD,
   FaceIdentityAnnouncer,
 } from './services/faceRecognitionService';
+import { GoogleContactsAuthError } from './services/googleContactsService';
 import { detectObjectsInImage } from './services/objectDetectionService';
 import { analyzeSceneWithBackend } from './services/sceneAnalysisService';
-import { parseVoiceCommand } from './services/voiceCommandService';
+import {
+  extractNameFromSpeech,
+  parseVoiceCommand,
+} from './services/voiceCommandService';
 import { WalkObstacleTracker } from './services/walkModeService';
 import type { CallCandidate, PendingCallState } from './types/calling';
 import type { CapturedFrame } from './types/camera';
@@ -59,6 +83,8 @@ interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
+
+type AppView = 'HOME' | 'AUTH' | 'APP';
 
 const EMPTY_DETECTIONS: DetectionSummary = {
   objects: [],
@@ -94,6 +120,9 @@ const BASELINE_ALERT_LABELS = new Set([
   'backpack',
   'potted plant',
 ]);
+
+const HOME_VOICE_GUIDE_TEXT =
+  'Welcome to SightMate, your voice-first visual assistant. Select Get Started to sign in with Google, synchronise your Google Contacts, register familiar faces by voice, and call people hands-free using the wake word Kural.';
 
 function scaleSummaryToFrame(
   summary: DetectionSummary,
@@ -142,6 +171,17 @@ async function loadImageElement(dataUrl: string): Promise<HTMLImageElement> {
 }
 
 export function App() {
+  const auth = useAuth();
+  const contactsState = useContacts(auth.user?.id ?? null);
+
+  const [currentView, setCurrentView] = useState<AppView>(() => {
+    if (typeof window !== 'undefined' && window.location.hash === '#auth') {
+      return 'AUTH';
+    }
+    return 'HOME';
+  });
+  const [isSpeakingHomeGuide, setIsSpeakingHomeGuide] = useState(false);
+
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -166,9 +206,9 @@ export function App() {
   );
   const [pendingCall, setPendingCall] =
     useState<PendingCallState>(INITIAL_CALL_STATE);
-
-  const auth = useAuth();
-  const contactsState = useContacts(auth.user?.id ?? null);
+  const [dialogContext, setDialogContext] = useState<AssistantDialogContext>(
+    IDLE_CONVERSATION_CONTEXT
+  );
 
   const [capturedSummary, setCapturedSummary] =
     useState<DetectionSummary>(EMPTY_DETECTIONS);
@@ -185,7 +225,6 @@ export function App() {
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingStep, setProcessingStep] = useState('');
-
   const [messages, setMessages] = useState<ChatMessage[]>([]);
 
   const lastSpokenAlertByKeyRef = useRef<Map<string, number>>(new Map());
@@ -194,10 +233,25 @@ export function App() {
   const identityAnnouncerRef = useRef<FaceIdentityAnnouncer>(
     new FaceIdentityAnnouncer()
   );
+  const lastRecognizedPersonRef = useRef<{
+    contactId?: string;
+    fullName: string;
+    relationship?: string;
+    recognizedAt: number;
+  } | null>(null);
+
   const activeModeRef = useRef<AppMode>(activeMode);
   activeModeRef.current = activeMode;
   const isProcessingRef = useRef<boolean>(isProcessing);
   isProcessingRef.current = isProcessing;
+  const dialogContextRef = useRef<AssistantDialogContext>(dialogContext);
+  dialogContextRef.current = dialogContext;
+
+  const welcomedUserRef = useRef<string | null>(null);
+  const autoSyncedUserRef = useRef<string | null>(null);
+  const prefsHydratedUserRef = useRef<string | null>(null);
+  const scheduleFollowUpRef = useRef<() => void>(() => undefined);
+  const cancelFollowUpRef = useRef<() => void>(() => undefined);
 
   const tts = useTextToSpeech();
 
@@ -220,6 +274,23 @@ export function App() {
     [tts]
   );
 
+  const askUserWithFollowUp = useCallback(
+    (promptText: string, nextContext?: AssistantDialogContext) => {
+      if (nextContext) {
+        setDialogContext(nextContext);
+      }
+      setLiveAnnouncement(promptText);
+      scheduleFollowUpRef.current();
+      tts.speak(promptText, {
+        force: true,
+        trackAsResponse: false,
+        priority: 'high',
+        interrupt: true,
+      });
+    },
+    [tts]
+  );
+
   const camera = useCamera({
     onStatusAnnouncement: (text) => announce(text, true),
   });
@@ -237,17 +308,46 @@ export function App() {
     void refreshPermissions();
   }, [refreshPermissions, camera.status]);
 
-  // Ref for registration hook so continuous perception can pause background matching during enrolment.
+  // Update document <title> dynamically for screen readers on route changes.
+  useEffect(() => {
+    if (currentView === 'HOME') {
+      document.title = 'SightMate | Voice-First Visual Assistant';
+    } else if (currentView === 'AUTH') {
+      document.title = 'Sign In | SightMate';
+    } else {
+      document.title = 'Assistant | SightMate';
+    }
+  }, [currentView]);
+
+  // Protected route enforcement: HOME -> AUTH -> APP (never enter APP without user).
+  useEffect(() => {
+    if (auth.loading) return;
+
+    if (auth.user) {
+      setCurrentView('APP');
+      setIsSpeakingHomeGuide(false);
+    } else if (currentView === 'APP') {
+      setCurrentView('AUTH');
+      camera.stopCamera();
+      tts.stop();
+    }
+  }, [auth.loading, auth.user, camera, currentView, tts]);
+
+  // Announce auth errors accessibly when on AUTH view.
+  useEffect(() => {
+    if (currentView === 'AUTH' && auth.authError) {
+      announce(auth.authError, true, 'high', true);
+    }
+  }, [announce, auth.authError, currentView]);
+
   const isRegisteringRef = useRef<boolean>(false);
 
   const handleContinuousDetectionUpdate = useCallback(
     (summary: DetectionSummary) => {
       latestLiveSummaryRef.current = summary;
-
-      // Skip alerts while face registration is actively capturing.
+      if (currentView !== 'APP' || !auth.user) return;
       if (isRegisteringRef.current) return;
 
-      // 1. Walk Mode Pipeline: continuous temporal tracking & directional alerts.
       if (activeModeRef.current === 'WALK') {
         const frameW = summary.frameWidth || 640;
         const { tracks, alert } = walkTrackerRef.current.update(
@@ -259,8 +359,6 @@ export function App() {
         if (alert) {
           setLastWalkAlert(alert.message);
           setLiveAnnouncement(alert.message);
-          // High-priority obstacle alerts may interrupt lower-priority speech,
-          // but should not interrupt an active high-priority warning unnecessarily.
           tts.speak(alert.message, {
             trackAsResponse: false,
             priority: alert.priority,
@@ -270,7 +368,6 @@ export function App() {
         return;
       }
 
-      // 2. Normal Mode optional baseline spoken alerts (muted by default).
       if (
         !spokenAlertsEnabled ||
         !tts.settings.autoSpeak ||
@@ -318,12 +415,25 @@ export function App() {
         }
       }
     },
-    [spokenAlertsEnabled, tts]
+    [auth.user, currentView, spokenAlertsEnabled, tts]
   );
 
   const handleMultiFaceRecognition = useCallback(
     (faces: DetectedFace[]) => {
-      if (isRegisteringRef.current) return;
+      if (currentView !== 'APP' || !auth.user || isRegisteringRef.current) return;
+
+      const recognizedPrimary = faces.find(
+        (f) => f.matchStatus === 'recognized' && f.matchedName
+      );
+      if (recognizedPrimary && recognizedPrimary.matchedName) {
+        lastRecognizedPersonRef.current = {
+          contactId: recognizedPrimary.contactId,
+          fullName: recognizedPrimary.matchedName,
+          relationship: recognizedPrimary.relationship,
+          recognizedAt: Date.now(),
+        };
+      }
+
       const evaluation = identityAnnouncerRef.current.evaluateScene(
         faces,
         recognitionThreshold
@@ -331,19 +441,18 @@ export function App() {
       if (!evaluation.shouldSpeak || !evaluation.message) return;
 
       setLiveAnnouncement(evaluation.message);
-      // In Walk Mode, recognition uses low priority so obstacle alerts stay dominant.
       tts.speak(evaluation.message, {
         trackAsResponse: false,
         priority: activeModeRef.current === 'WALK' ? 'low' : 'normal',
         interrupt: activeModeRef.current !== 'WALK',
       });
     },
-    [recognitionThreshold, tts]
+    [auth.user, currentView, recognitionThreshold, tts]
   );
 
   const perception = useContinuousPerception({
     videoRef: camera.videoRef,
-    cameraStatus: camera.status,
+    cameraStatus: currentView === 'APP' && auth.user ? camera.status : 'idle',
     activeMode,
     registeredProfiles: contactsState.decryptedProfiles,
     recognitionEnabled,
@@ -364,9 +473,13 @@ export function App() {
     videoRef: camera.videoRef,
     cameraStatus: camera.status,
     onStartCamera: handleStartCamera,
-    onSpeakPrompt: (text, priority = 'normal') => {
+    onSpeakPrompt: (text, priority = 'normal', expectReply = false) => {
       setLiveAnnouncement(text);
+      if (expectReply) {
+        scheduleFollowUpRef.current();
+      }
       tts.speak(text, {
+        force: expectReply,
         trackAsResponse: false,
         priority,
         interrupt: true,
@@ -374,6 +487,12 @@ export function App() {
     },
     ensureRecognitionWorker: perception.ensureRecognitionWorker,
     onEnrollmentSaved: contactsState.refreshContacts,
+    onSamplesCapturedForNaming: () => {
+      askUserWithFollowUp("What is this person's name?", {
+        type: 'REG_AWAITING_NAME',
+        updatedAt: Date.now(),
+      });
+    },
   });
 
   isRegisteringRef.current =
@@ -382,22 +501,107 @@ export function App() {
     registration.regState === 'NAMING' ||
     registration.regState === 'SAVING';
 
-  // Clear call confirmation, identity streaks, live announcements, and scene state cleanly on user switch/logout.
+  // Reset sensitive per-user session state when user signs out or switches accounts.
   useEffect(() => {
     setPendingCall(INITIAL_CALL_STATE);
+    setDialogContext(IDLE_CONVERSATION_CONTEXT);
+    cancelFollowUpRef.current();
     setLiveAnnouncement('');
     setMessages([]);
     setSceneDescription(null);
     setSceneSource(null);
+    lastRecognizedPersonRef.current = null;
     identityAnnouncerRef.current.reset();
     lastSpokenAlertByKeyRef.current.clear();
-  }, [auth.user?.id]);
+    if (!auth.user) {
+      welcomedUserRef.current = null;
+      autoSyncedUserRef.current = null;
+      prefsHydratedUserRef.current = null;
+    }
+  }, [auth.user]);
+
+  const handleSyncGoogleContacts = useCallback(
+    async (spoken = true) => {
+      try {
+        const res = await contactsState.syncGoogleContacts();
+        if (spoken) {
+          announce(res.spokenSummary, true, 'high', true);
+        }
+        return res;
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : '';
+        if (err instanceof GoogleContactsAuthError) {
+          const msg =
+            detail ||
+            'Google Contacts permission is needed. Please select Connect Google Contacts and allow contacts access.';
+          announce(msg, spoken, 'high', true);
+          return null;
+        }
+        const failMsg = detail
+          ? `Google Contacts synchronisation failed: ${detail}`
+          : "I couldn't synchronise your contacts right now. Please try again.";
+        announce(failMsg, spoken, 'high', true);
+        return null;
+      }
+    },
+    [announce, contactsState]
+  );
+
+  // Welcome the user when arriving inside the Main App and auto-sync Google Contacts once per login.
+  useEffect(() => {
+    if (!auth.user || currentView !== 'APP') return;
+    const uid = auth.user.id;
+
+    if (welcomedUserRef.current !== uid) {
+      welcomedUserRef.current = uid;
+      const welcomeMsg =
+        'Welcome to SightMate. Your assistant is ready. Say Kural whenever you need me.';
+      setLiveAnnouncement(welcomeMsg);
+      tts.speak(welcomeMsg, {
+        force: true,
+        trackAsResponse: false,
+        priority: 'normal',
+        interrupt: false,
+      });
+    }
+
+    if (
+      auth.googleContactsAuthorized &&
+      autoSyncedUserRef.current !== uid
+    ) {
+      autoSyncedUserRef.current = uid;
+      void handleSyncGoogleContacts(true);
+    }
+  }, [auth.googleContactsAuthorized, auth.user, currentView, handleSyncGoogleContacts, tts]);
+
+  // Hydrate persisted user preferences from Supabase / IndexedDB once per user.
+  useEffect(() => {
+    const uid = auth.user?.id;
+    if (!uid || prefsHydratedUserRef.current === uid) return;
+    prefsHydratedUserRef.current = uid;
+
+    void loadUserPreferences(uid)
+      .then((prefs) => {
+        if (!prefs) return;
+        tts.updateSettings({
+          rate: prefs.speechRate,
+          pitch: prefs.speechPitch,
+          volume: prefs.speechVolume,
+          voiceURI: prefs.preferredVoiceUri ?? null,
+          autoSpeak: prefs.autoSpeak,
+        });
+        setRecognitionThreshold(prefs.recognitionThreshold);
+      })
+      .catch(() => undefined);
+  }, [auth.user?.id, tts]);
 
   const confirmAndDialCandidate = useCallback(
     (candidate: CallCandidate) => {
       const validation = sanitizeAndValidatePhoneNumber(candidate.phoneNumber);
       if (!validation.valid) {
-        const msg = validation.error ?? 'This contact does not have a valid phone number.';
+        const msg =
+          validation.error ??
+          `${candidate.fullName} does not have a valid phone number saved.`;
         setPendingCall({
           ...INITIAL_CALL_STATE,
           statusMessage: msg,
@@ -406,14 +610,14 @@ export function App() {
         return;
       }
 
-      const callingMsg = `Calling ${candidate.fullName}.`;
+      const callingMsg = `Opening the dialler to call ${candidate.fullName}.`;
       setPendingCall({
         stage: 'DIALING',
         query: candidate.fullName,
         candidates: [],
         selectedCandidate: candidate,
         lastDialedUri: validation.telUri,
-        statusMessage: `${callingMsg} Opening your phone dialler for ${validation.dialDigits}.`,
+        statusMessage: `${callingMsg} (${validation.dialDigits})`,
       });
       announce(callingMsg, true, 'high');
       openDevicePhoneDialer(validation.telUri);
@@ -422,22 +626,25 @@ export function App() {
   );
 
   const cancelPendingCall = useCallback(() => {
+    cancelFollowUpRef.current();
     setPendingCall(INITIAL_CALL_STATE);
     announce('Call cancelled.', true, 'high');
   }, [announce]);
 
   const startCallByContactRecord = useCallback(
     (contact: ContactRecord) => {
-      const validation = sanitizeAndValidatePhoneNumber(contact.phoneNumber);
+      const primaryPhone = getPrimaryPhoneForContact(contact);
+      const validation = sanitizeAndValidatePhoneNumber(primaryPhone);
       if (!validation.valid) {
         const msg =
-          validation.error ?? `${contact.fullName} does not have a valid phone number.`;
+          validation.error ??
+          `${contact.fullName} does not have a valid phone number.`;
         setPendingCall({ ...INITIAL_CALL_STATE, statusMessage: msg });
         announce(msg, true, 'high');
         return;
       }
 
-      const promptMsg = `I found ${contact.fullName}. Would you like me to call?`;
+      const promptMsg = `I found ${contact.fullName}. Would you like me to call them?`;
       setPendingCall({
         stage: 'CONFIRMING',
         query: contact.fullName,
@@ -445,7 +652,8 @@ export function App() {
         selectedCandidate: {
           contactId: contact.id,
           fullName: contact.fullName,
-          phoneNumber: contact.phoneNumber,
+          phoneNumber: primaryPhone,
+          phoneNumbers: contact.phoneNumbers.map((p) => p.value),
           relationship: contact.relationship,
           score: 1,
           matchReason: 'exact-name',
@@ -453,9 +661,9 @@ export function App() {
         lastDialedUri: null,
         statusMessage: promptMsg,
       });
-      announce(promptMsg, true, 'high');
+      askUserWithFollowUp(promptMsg);
     },
-    [announce]
+    [announce, askUserWithFollowUp]
   );
 
   const handleVoiceCallQuery = useCallback(
@@ -490,7 +698,7 @@ export function App() {
           lastDialedUri: null,
           statusMessage: msg,
         });
-        announce(msg, true, 'high');
+        askUserWithFollowUp(msg);
         return;
       }
 
@@ -513,12 +721,11 @@ export function App() {
         lastDialedUri: null,
         statusMessage: promptMsg,
       });
-      announce(promptMsg, true, 'high');
+      askUserWithFollowUp(promptMsg);
     },
-    [announce, auth.user, contactsState.contacts]
+    [announce, askUserWithFollowUp, auth.user, contactsState.contacts]
   );
 
-  // Mode activation / deactivation helpers with explicit state & spoken confirmation.
   const activateWalkMode = useCallback(async () => {
     if (activeModeRef.current === 'WALK') {
       announce('Walk mode is already active.', true, 'normal', true);
@@ -566,7 +773,6 @@ export function App() {
     });
   }, [announce, tts]);
 
-  // Track online/offline status and PWA install prompt.
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
@@ -631,7 +837,6 @@ export function App() {
     []
   );
 
-  // Pipeline B: On-demand cloud scene understanding (does not block Pipeline A or Walk Mode).
   const handleDescribeSurroundings = useCallback(async () => {
     if (isProcessing) return;
 
@@ -712,7 +917,6 @@ export function App() {
       );
 
       setLiveAnnouncement('Scene description ready.');
-      // In Walk Mode, do not interrupt active walking alerts with lengthy descriptions.
       if (tts.settings.autoSpeak && activeModeRef.current === 'NORMAL') {
         tts.speak(response.answer, { priority: 'normal' });
       }
@@ -738,12 +942,345 @@ export function App() {
     tts,
   ]);
 
+  const handleActiveConversationTurn = useCallback(
+    async (
+      rawInput: string,
+      ctx: AssistantDialogContext
+    ): Promise<boolean> => {
+      if (ctx.type === 'IDLE') return false;
+      const now = Date.now();
+      const yn = interpretYesNo(rawInput);
+
+      if (yn === 'cancel') {
+        cancelFollowUpRef.current();
+        setDialogContext(IDLE_CONVERSATION_CONTEXT);
+        registration.cancelRegistration();
+        announce('Cancelled.', true, 'high');
+        return true;
+      }
+
+      switch (ctx.type) {
+        case 'REG_AWAITING_NAME': {
+          const spokenName = extractNameFromSpeech(rawInput);
+          if (!spokenName) {
+            askUserWithFollowUp(
+              'I did not catch the name. Please say the person’s name.',
+              { type: 'REG_AWAITING_NAME', updatedAt: now }
+            );
+            return true;
+          }
+
+          registration.setPendingName(spokenName);
+          const lookup = searchContactsForRegistration(
+            spokenName,
+            contactsState.contacts
+          );
+
+          if (lookup.status === 'single') {
+            askUserWithFollowUp(
+              `I found ${lookup.contact.fullName} in your contacts. Is this the person you want to register?`,
+              {
+                type: 'REG_CONFIRM_EXISTING_CONTACT',
+                contact: lookup.contact,
+                spokenName,
+                updatedAt: now,
+              }
+            );
+            return true;
+          }
+
+          if (lookup.status === 'multiple') {
+            const listed = lookup.contacts
+              .map((c) => c.fullName)
+              .join(' and ');
+            askUserWithFollowUp(
+              `I found ${lookup.contacts.length} contacts matching ${spokenName}: ${listed}. Which person is standing in front of you?`,
+              {
+                type: 'REG_DISAMBIGUATE_CONTACT',
+                candidates: lookup.contacts,
+                spokenName,
+                updatedAt: now,
+              }
+            );
+            return true;
+          }
+
+          askUserWithFollowUp(
+            `I couldn't find ${spokenName} in your contacts. Would you like me to create a new contact for ${spokenName}?`,
+            {
+              type: 'REG_CONFIRM_CREATE_CONTACT',
+              pendingName: spokenName,
+              updatedAt: now,
+            }
+          );
+          return true;
+        }
+
+        case 'REG_CONFIRM_EXISTING_CONTACT': {
+          if (yn === 'yes') {
+            setDialogContext(IDLE_CONVERSATION_CONTEXT);
+            await registration.submitContactDetailsAndSave({
+              contactId: ctx.contact.id,
+              fullName: ctx.contact.fullName,
+              phoneNumber: getPrimaryPhoneForContact(ctx.contact),
+              relationship: ctx.contact.relationship,
+            });
+            return true;
+          }
+          if (yn === 'no') {
+            askUserWithFollowUp(
+              `Okay. Would you like me to create a new contact for ${ctx.spokenName} instead?`,
+              {
+                type: 'REG_CONFIRM_CREATE_CONTACT',
+                pendingName: ctx.spokenName,
+                updatedAt: now,
+              }
+            );
+            return true;
+          }
+          askUserWithFollowUp(
+            `Please say yes to save to ${ctx.contact.fullName}, or no to create a new contact.`,
+            { ...ctx, updatedAt: now }
+          );
+          return true;
+        }
+
+        case 'REG_DISAMBIGUATE_CONTACT': {
+          const picked = resolveCandidateFromSpeech(rawInput, ctx.candidates);
+          if (picked === 'create-new') {
+            askUserWithFollowUp(
+              `Okay. Would you like me to create a new contact for ${ctx.spokenName}?`,
+              {
+                type: 'REG_CONFIRM_CREATE_CONTACT',
+                pendingName: ctx.spokenName,
+                updatedAt: now,
+              }
+            );
+            return true;
+          }
+          if (picked) {
+            setDialogContext(IDLE_CONVERSATION_CONTEXT);
+            await registration.submitContactDetailsAndSave({
+              contactId: picked.id,
+              fullName: picked.fullName,
+              phoneNumber: getPrimaryPhoneForContact(picked),
+              relationship: picked.relationship,
+            });
+            return true;
+          }
+          const names = ctx.candidates.map((c) => c.fullName).join(', or ');
+          askUserWithFollowUp(
+            `Please say ${names}, or say create a new contact.`,
+            { ...ctx, updatedAt: now }
+          );
+          return true;
+        }
+
+        case 'REG_CONFIRM_CREATE_CONTACT': {
+          if (yn === 'yes') {
+            askUserWithFollowUp(
+              `Would you also like to save ${ctx.pendingName}'s phone number?`,
+              {
+                type: 'REG_ASK_PHONE_WANTED',
+                pendingName: ctx.pendingName,
+                updatedAt: now,
+              }
+            );
+            return true;
+          }
+          if (yn === 'no') {
+            setDialogContext(IDLE_CONVERSATION_CONTEXT);
+            registration.cancelRegistration();
+            announce('Registration cancelled.', true, 'high');
+            return true;
+          }
+          askUserWithFollowUp(
+            `Please say yes to create a new contact for ${ctx.pendingName}, or no to cancel.`,
+            { ...ctx, updatedAt: now }
+          );
+          return true;
+        }
+
+        case 'REG_ASK_PHONE_WANTED': {
+          const directPhone = parseSpokenPhoneNumber(rawInput);
+          if (directPhone.valid) {
+            registration.setPendingPhone(directPhone.normalized);
+            askUserWithFollowUp(
+              `Is ${directPhone.spokenDigits} correct?`,
+              {
+                type: 'REG_CONFIRM_PHONE',
+                pendingName: ctx.pendingName,
+                pendingPhone: directPhone.normalized,
+                updatedAt: now,
+              }
+            );
+            return true;
+          }
+          if (yn === 'yes') {
+            askUserWithFollowUp(
+              `Please tell me ${ctx.pendingName}'s phone number.`,
+              {
+                type: 'REG_AWAITING_PHONE',
+                pendingName: ctx.pendingName,
+                updatedAt: now,
+              }
+            );
+            return true;
+          }
+          if (yn === 'no') {
+            setDialogContext(IDLE_CONVERSATION_CONTEXT);
+            await registration.submitContactDetailsAndSave({
+              fullName: ctx.pendingName,
+              phoneNumber: '',
+            });
+            return true;
+          }
+          askUserWithFollowUp(
+            `Would you like to save ${ctx.pendingName}'s phone number? Say yes or no.`,
+            { ...ctx, updatedAt: now }
+          );
+          return true;
+        }
+
+        case 'REG_AWAITING_PHONE': {
+          if (yn === 'no') {
+            setDialogContext(IDLE_CONVERSATION_CONTEXT);
+            await registration.submitContactDetailsAndSave({
+              fullName: ctx.pendingName,
+              phoneNumber: '',
+            });
+            return true;
+          }
+          const parsed = parseSpokenPhoneNumber(rawInput);
+          if (!parsed.valid) {
+            askUserWithFollowUp(
+              `${parsed.error ?? 'I did not hear a valid phone number.'} Please say the digits clearly.`,
+              { ...ctx, updatedAt: now }
+            );
+            return true;
+          }
+          registration.setPendingPhone(parsed.normalized);
+          askUserWithFollowUp(`Is ${parsed.spokenDigits} correct?`, {
+            type: 'REG_CONFIRM_PHONE',
+            pendingName: ctx.pendingName,
+            pendingPhone: parsed.normalized,
+            updatedAt: now,
+          });
+          return true;
+        }
+
+        case 'REG_CONFIRM_PHONE': {
+          if (yn === 'yes') {
+            setDialogContext(IDLE_CONVERSATION_CONTEXT);
+            await registration.submitContactDetailsAndSave({
+              fullName: ctx.pendingName,
+              phoneNumber: ctx.pendingPhone,
+            });
+            return true;
+          }
+          if (yn === 'no') {
+            askUserWithFollowUp(
+              `Okay. Please tell me ${ctx.pendingName}'s phone number again.`,
+              {
+                type: 'REG_AWAITING_PHONE',
+                pendingName: ctx.pendingName,
+                updatedAt: now,
+              }
+            );
+            return true;
+          }
+          askUserWithFollowUp('Please say yes to save or no to re-enter.', {
+            ...ctx,
+            updatedAt: now,
+          });
+          return true;
+        }
+
+        case 'DELETE_PROFILE_CONFIRMING': {
+          if (yn === 'yes') {
+            setDialogContext(IDLE_CONVERSATION_CONTEXT);
+            await contactsState.removeFacialProfile(ctx.contact.id);
+            announce(
+              `${ctx.contact.fullName}'s facial profile has been removed.`,
+              true,
+              'high'
+            );
+            return true;
+          }
+          if (yn === 'no') {
+            setDialogContext(IDLE_CONVERSATION_CONTEXT);
+            announce(
+              `Kept ${ctx.contact.fullName}'s facial profile.`,
+              true,
+              'normal'
+            );
+            return true;
+          }
+          askUserWithFollowUp(
+            `Say yes to remove ${ctx.contact.fullName}'s facial profile, or no to keep it.`,
+            { ...ctx, updatedAt: now }
+          );
+          return true;
+        }
+
+        case 'UPDATE_CONTACT_DETAIL': {
+          const patch = parseContactDetailUpdate(rawInput);
+          if (!patch) {
+            askUserWithFollowUp(
+              'Please say the updated phone number or relationship, or say cancel.',
+              { ...ctx, updatedAt: now }
+            );
+            return true;
+          }
+          setDialogContext(IDLE_CONVERSATION_CONTEXT);
+          await contactsState.editContact(ctx.contact.id, patch);
+          announce(`Updated ${ctx.contact.fullName}'s contact details.`, true, 'high');
+          return true;
+        }
+      }
+    },
+    [announce, askUserWithFollowUp, contactsState, registration]
+  );
+
   const handleSubmitQuestion = useCallback(
     async (rawQuestion: string) => {
       const trimmed = rawQuestion.trim();
       if (!trimmed || isProcessing) return;
 
-      // 1. Intercept Walk Mode, Voice Calling, and Face Registration commands first.
+      // Expire stale multi-turn contexts automatically
+      const activeCtx = isConversationExpired(dialogContextRef.current)
+        ? IDLE_CONVERSATION_CONTEXT
+        : dialogContextRef.current;
+      if (
+        dialogContextRef.current.type !== 'IDLE' &&
+        activeCtx.type === 'IDLE'
+      ) {
+        setDialogContext(IDLE_CONVERSATION_CONTEXT);
+      }
+
+      // 0. If user isn't inside main app, route Home/Auth voice commands cleanly
+      if (currentView !== 'APP' || !auth.user) {
+        const lower = trimmed.toLowerCase();
+        if (currentView === 'HOME' && (lower.includes('get started') || lower.includes('start'))) {
+          setIsSpeakingHomeGuide(false);
+          tts.stop();
+          setCurrentView('AUTH');
+          return;
+        }
+        if (currentView === 'AUTH' && lower.includes('google')) {
+          await auth.loginWithGoogle({ includeContactsScope: true, promptConsent: false });
+          return;
+        }
+        return;
+      }
+
+      // 1. Handle active conversational follow-ups first (no "Kural" repeat required).
+      if (activeCtx.type !== 'IDLE') {
+        const handled = await handleActiveConversationTurn(trimmed, activeCtx);
+        if (handled) return;
+      }
+
+      // 2. Parse structured single-turn assistant commands.
       const command = parseVoiceCommand(
         trimmed,
         registration.regState,
@@ -751,18 +1288,147 @@ export function App() {
       );
       if (command) {
         switch (command.type) {
-          case 'CALL_CONTACT':
-            handleVoiceCallQuery(command.query);
+          case 'SYNC_GOOGLE_CONTACTS':
+            await handleSyncGoogleContacts(true);
             return;
-          case 'LIST_CALLABLE_CONTACTS': {
-            if (!auth.user) {
+          case 'CONNECT_GOOGLE_CONTACTS':
+            await auth.loginWithGoogle({
+              includeContactsScope: true,
+              promptConsent: true,
+            });
+            return;
+          case 'COUNT_REGISTERED_PEOPLE':
+          case 'LIST_REGISTERED_PEOPLE': {
+            const enrolled = contactsState.contacts.filter(
+              (c) => c.hasFacialProfile
+            );
+            const msg =
+              enrolled.length === 0
+                ? `You have ${contactsState.contacts.length} contacts and 0 familiar faces registered yet. Say register a new person to begin.`
+                : `You have registered ${enrolled.length} ${
+                    enrolled.length === 1 ? 'person' : 'people'
+                  }: ${enrolled
+                    .slice(0, 8)
+                    .map((c) => c.fullName)
+                    .join(', ')}.`;
+            announce(msg, true, 'high');
+            return;
+          }
+          case 'CHECK_RECOGNISES_PERSON': {
+            const outcome = searchContactsForRegistration(
+              command.query,
+              contactsState.contacts
+            );
+            if (outcome.status === 'not-found') {
               announce(
-                'Please sign in first to hear your saved contacts.',
+                `No contact named ${command.query} was found.`,
+                true,
+                'high'
+              );
+            } else if (outcome.status === 'single') {
+              const c = outcome.contact;
+              announce(
+                c.hasFacialProfile
+                  ? `Yes, ${c.fullName} is registered with ${c.faceSampleCount} facial samples.`
+                  : `${c.fullName} is in your contacts, but does not have a registered face profile yet.`,
+                true,
+                'high'
+              );
+            } else {
+              announce(
+                `You have ${outcome.contacts.length} contacts matching ${command.query}. ${outcome.contacts
+                  .map(
+                    (c) =>
+                      `${c.fullName} is ${
+                        c.hasFacialProfile ? 'registered' : 'not yet registered'
+                      }`
+                  )
+                  .join('. ')}.`,
+                true,
+                'high'
+              );
+            }
+            return;
+          }
+          case 'REMOVE_FACE_PROFILE': {
+            const outcome = searchContactsForRegistration(
+              command.query,
+              contactsState.contacts
+            );
+            if (outcome.status === 'not-found') {
+              announce(
+                `I couldn't find ${command.query} in your contacts.`,
                 true,
                 'high'
               );
               return;
             }
+            const target =
+              outcome.status === 'single'
+                ? outcome.contact
+                : outcome.contacts[0];
+            if (!target.hasFacialProfile) {
+              announce(
+                `${target.fullName} does not have a saved facial profile.`,
+                true,
+                'high'
+              );
+              return;
+            }
+            askUserWithFollowUp(
+              `Are you sure you want to remove the facial profile for ${target.fullName}?`,
+              {
+                type: 'DELETE_PROFILE_CONFIRMING',
+                contact: target,
+                updatedAt: Date.now(),
+              }
+            );
+            return;
+          }
+          case 'UPDATE_CONTACT_DETAILS': {
+            const outcome = searchContactsForRegistration(
+              command.query,
+              contactsState.contacts
+            );
+            if (outcome.status === 'not-found') {
+              announce(
+                `I couldn't find ${command.query} in your contacts.`,
+                true,
+                'high'
+              );
+              return;
+            }
+            const target =
+              outcome.status === 'single'
+                ? outcome.contact
+                : outcome.contacts[0];
+            askUserWithFollowUp(
+              `Updating ${target.fullName}. Tell me the new phone number or relationship, or say cancel.`,
+              {
+                type: 'UPDATE_CONTACT_DETAIL',
+                contact: target,
+                updatedAt: Date.now(),
+              }
+            );
+            return;
+          }
+          case 'CALL_LAST_RECOGNIZED': {
+            const recent = lastRecognizedPersonRef.current;
+            if (recent && Date.now() - recent.recognizedAt < 120_000) {
+              handleVoiceCallQuery(recent.fullName);
+            } else {
+              announce(
+                'No familiar person was recognised recently. Please say call followed by the contact name.',
+                true,
+                'high'
+              );
+            }
+            return;
+          }
+          case 'CALL_CONTACT':
+            handleVoiceCallQuery(command.query);
+            return;
+          case 'LIST_CALLABLE_CONTACTS': {
             const summaryMsg = formatCallableContactsSummary(
               contactsState.contacts
             );
@@ -812,12 +1478,10 @@ export function App() {
                 lastDialedUri: null,
                 statusMessage: promptMsg,
               });
-              announce(promptMsg, true, 'high');
+              askUserWithFollowUp(promptMsg);
             } else {
-              announce(
-                'I did not catch which contact you meant. Please say the full name or say cancel.',
-                true,
-                'high'
+              askUserWithFollowUp(
+                'I did not catch which contact you meant. Please say the full name or say cancel.'
               );
             }
             return;
@@ -829,24 +1493,38 @@ export function App() {
             deactivateWalkMode();
             return;
           case 'START_FACE_REGISTRATION':
+            setDialogContext(IDLE_CONVERSATION_CONTEXT);
             await registration.startRegistration({ viaVoice: true });
             return;
           case 'CANCEL_FACE_REGISTRATION':
+            setDialogContext(IDLE_CONVERSATION_CONTEXT);
             registration.cancelRegistration();
             announce('Face registration cancelled.', true, 'high');
             return;
           case 'PROVIDE_PERSON_NAME':
-            registration.setPendingName(command.name);
-            announce(
-              `Got the name ${command.name}. Please enter or confirm their phone number below to save.`,
-              true,
-              'high'
-            );
+            await handleActiveConversationTurn(trimmed, {
+              type: 'REG_AWAITING_NAME',
+              updatedAt: Date.now(),
+            });
+            return;
+          case 'START_CAMERA':
+            await handleStartCamera();
+            return;
+          case 'STOP_CAMERA':
+            camera.stopCamera();
+            return;
+          case 'DESCRIBE_SURROUNDINGS':
+            await handleDescribeSurroundings();
+            return;
+          case 'SIGN_OUT':
+            await auth.logout();
+            setCurrentView('HOME');
+            announce('Signed out of SightMate.', true, 'high');
             return;
         }
       }
 
-      // 2. Otherwise process as a normal scene Q&A request (Pipeline B).
+      // 3. Otherwise process as a scene Q&A request (Pipeline B).
       setAnalysisError(null);
       setAnalysisWarning(null);
       setIsProcessing(true);
@@ -867,7 +1545,7 @@ export function App() {
 
         if (!frame) {
           const msg =
-            'No image is available yet. Please start the camera and capture a frame first.';
+            'No image is available yet. Say open camera or start the camera first.';
           setAnalysisError(msg);
           announce(msg, true, 'high');
           return;
@@ -951,13 +1629,19 @@ export function App() {
       activateWalkMode,
       analysedFrameId,
       announce,
-      auth.user,
+      askUserWithFollowUp,
+      auth,
       camera,
       cancelPendingCall,
       capturedSummary,
       confirmAndDialCandidate,
-      contactsState.contacts,
+      contactsState,
+      currentView,
       deactivateWalkMode,
+      handleActiveConversationTurn,
+      handleDescribeSurroundings,
+      handleStartCamera,
+      handleSyncGoogleContacts,
       handleVoiceCallQuery,
       isOnline,
       isProcessing,
@@ -977,7 +1661,8 @@ export function App() {
   const speech = useSpeechRecognition({
     userId: auth.user?.id ?? null,
     audioSettings: tts.settings,
-    pauseWakeWord: tts.isSpeaking || isProcessing,
+    pauseWakeWord: tts.isSpeaking || isProcessing || currentView !== 'APP',
+    isSpeaking: tts.isSpeaking,
     onFinalTranscript: (finalText) => {
       speech.setAssistantState('EXECUTING');
       void submitRef.current(finalText).finally(() => {
@@ -989,7 +1674,9 @@ export function App() {
       announce(text, speakAloud),
   });
 
-  // Synchronize RESPONDING <-> IDLE assistant state with active TTS playback.
+  scheduleFollowUpRef.current = speech.scheduleFollowUpListen;
+  cancelFollowUpRef.current = speech.cancelFollowUpListen;
+
   useEffect(() => {
     if (tts.isSpeaking && speech.assistantState !== 'LISTENING') {
       speech.setAssistantState('RESPONDING');
@@ -997,6 +1684,34 @@ export function App() {
       speech.setAssistantState('IDLE');
     }
   }, [speech, tts.isSpeaking]);
+
+  useEffect(() => {
+    if (!tts.isSpeaking && isSpeakingHomeGuide) {
+      setIsSpeakingHomeGuide(false);
+    }
+  }, [isSpeakingHomeGuide, tts.isSpeaking]);
+
+  const handlePersistPreferences = useCallback(
+    (patch: {
+      threshold?: number;
+      wakeWordMode?: 'hybrid' | 'acoustic-offline' | 'speech-only';
+    }) => {
+      const uid = auth.user?.id;
+      if (!uid) return;
+      void saveUserPreferences({
+        userId: uid,
+        speechRate: tts.settings.rate,
+        speechPitch: tts.settings.pitch,
+        speechVolume: tts.settings.volume,
+        preferredVoiceUri: tts.settings.voiceURI ?? null,
+        autoSpeak: tts.settings.autoSpeak,
+        recognitionThreshold: patch.threshold ?? recognitionThreshold,
+        wakeWordMode: patch.wakeWordMode ?? speech.wakeWordMode,
+        updatedAt: Date.now(),
+      }).catch(() => undefined);
+    },
+    [auth.user?.id, recognitionThreshold, speech.wakeWordMode, tts.settings]
+  );
 
   const handleClearFrame = useCallback(() => {
     camera.clearCapturedFrame();
@@ -1020,6 +1735,87 @@ export function App() {
     }
   };
 
+  // 1. HOME PAGE VIEW
+  if (currentView === 'HOME' && !auth.user) {
+    return (
+      <>
+        <div className="visually-hidden" aria-live="polite" aria-atomic="true">
+          {liveAnnouncement}
+        </div>
+        <HomePage
+          isSpeakingGuide={isSpeakingHomeGuide}
+          speechSupported={speech.supported}
+          onGetStarted={() => {
+            tts.stop();
+            setIsSpeakingHomeGuide(false);
+            setCurrentView('AUTH');
+            if (typeof window !== 'undefined') {
+              window.location.hash = 'auth';
+            }
+          }}
+          onToggleVoiceGuide={() => {
+            if (isSpeakingHomeGuide) {
+              tts.stop();
+              setIsSpeakingHomeGuide(false);
+            } else {
+              setIsSpeakingHomeGuide(true);
+              setLiveAnnouncement(HOME_VOICE_GUIDE_TEXT);
+              tts.speak(HOME_VOICE_GUIDE_TEXT, {
+                force: true,
+                trackAsResponse: false,
+                priority: 'high',
+                interrupt: true,
+              });
+            }
+          }}
+          onVoiceActivate={() => {
+            tts.stop();
+            setIsSpeakingHomeGuide(false);
+            speech.startListening();
+          }}
+        />
+      </>
+    );
+  }
+
+  // 2. PROTECTED AUTHENTICATION VIEW
+  if (!auth.user || currentView === 'AUTH') {
+    return (
+      <>
+        <div className="visually-hidden" aria-live="polite" aria-atomic="true">
+          {liveAnnouncement}
+        </div>
+        <AuthPanel
+          user={null}
+          loading={auth.loading}
+          isSupabaseBackend={auth.isSupabaseBackend}
+          googleContactsAuthorized={
+            auth.googleContactsAuthorized &&
+            !contactsState.needsGoogleContactsAuth
+          }
+          authError={auth.authError}
+          authNotice={auth.authNotice}
+          speechSupported={speech.supported}
+          onGoogleLogin={auth.loginWithGoogle}
+          onRegister={auth.register}
+          onLogin={auth.login}
+          onLogout={auth.logout}
+          onClearError={() => auth.setAuthError(null)}
+          onBackHome={() => {
+            tts.stop();
+            setCurrentView('HOME');
+            if (typeof window !== 'undefined') {
+              window.location.hash = '';
+            }
+          }}
+          onVoiceAuthCommand={() => speech.startListening()}
+          onSpeakStatus={(text) => announce(text, true, 'high', true)}
+        />
+      </>
+    );
+  }
+
+  // 3. AUTHENTICATED MAIN APPLICATION VIEW
   const canDescribe = camera.status === 'active' || Boolean(camera.capturedFrame);
   const isLiveMode = camera.status === 'active';
 
@@ -1059,12 +1855,11 @@ export function App() {
               SightMate
             </h1>
             <p className="text-sm font-normal text-[#5C5753]">
-              Visual assistance with Walk Mode &amp; local face recognition
+              Voice-First Personal Visual Assistant
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Active Mode Badge */}
             <div
               role="status"
               aria-live="polite"
@@ -1078,7 +1873,6 @@ export function App() {
               <span>{activeMode === 'WALK' ? 'Walk mode' : 'Normal mode'}</span>
             </div>
 
-            {/* Online / Offline Badge */}
             <div
               role="status"
               aria-live="polite"
@@ -1093,9 +1887,7 @@ export function App() {
               ) : (
                 <WifiOff className="h-4 w-4 shrink-0 text-white" aria-hidden="true" />
               )}
-              <span>
-                {isOnline ? 'Online' : 'Offline (Local only)'}
-              </span>
+              <span>{isOnline ? 'Online' : 'Offline (Local only)'}</span>
             </div>
 
             {installPrompt && (
@@ -1111,8 +1903,88 @@ export function App() {
           </div>
         </div>
 
+        {/* Accessible Quick-Action Voice & Navigation Strip */}
+        <nav
+          aria-label="Primary assistant shortcuts"
+          className="mx-auto mt-3 flex max-w-5xl flex-wrap items-center gap-2"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              if (!speech.wakeWordEnabled) {
+                speech.toggleWakeWord();
+              } else {
+                speech.startListening();
+              }
+            }}
+            className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-[#4B2E24] px-4 py-2 text-sm font-semibold text-white hover:bg-[#5E3B2E]"
+          >
+            <Mic className="h-4 w-4" aria-hidden="true" />
+            <span>
+              {speech.wakeWordEnabled ? 'Ask Kural Now' : 'Enable “Kural” Assistant'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void registration.startRegistration({ viaVoice: true })}
+            className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[#D8CFC4] bg-[#FAF7F2] px-3.5 py-2 text-sm font-semibold text-[#252322] hover:border-[#4B2E24]"
+          >
+            <UserPlus className="h-4 w-4 text-[#4B2E24]" aria-hidden="true" />
+            <span>Register Face</span>
+          </button>
+
+          {auth.isSupabaseBackend && (
+            <button
+              type="button"
+              disabled={contactsState.syncingGoogle}
+              onClick={() => {
+                if (
+                  auth.googleContactsAuthorized &&
+                  !contactsState.needsGoogleContactsAuth
+                ) {
+                  void handleSyncGoogleContacts(true);
+                } else {
+                  void auth.loginWithGoogle({
+                    includeContactsScope: true,
+                    promptConsent: true,
+                  });
+                }
+              }}
+              className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[#D8CFC4] bg-[#FAF7F2] px-3.5 py-2 text-sm font-semibold text-[#252322] hover:border-[#4B2E24] disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-4 w-4 text-[#4B2E24] ${
+                  contactsState.syncingGoogle ? 'animate-spin' : ''
+                }`}
+                aria-hidden="true"
+              />
+              <span>
+                {auth.googleContactsAuthorized &&
+                !contactsState.needsGoogleContactsAuth
+                  ? contactsState.syncingGoogle
+                    ? 'Syncing…'
+                    : 'Sync Contacts'
+                  : 'Connect Google Contacts'}
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              const msg = formatCallableContactsSummary(contactsState.contacts);
+              announce(msg, true, 'high');
+            }}
+            className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-[#D8CFC4] bg-[#FAF7F2] px-3.5 py-2 text-sm font-semibold text-[#252322] hover:border-[#4B2E24]"
+          >
+            <Phone className="h-4 w-4 text-[#4B2E24]" aria-hidden="true" />
+            <span>Who Can I Call?</span>
+          </button>
+        </nav>
+
         {/* Camera & Microphone Permission Status Strip */}
-        <div className="mx-auto mt-3 flex max-w-5xl flex-wrap items-center gap-2.5 text-xs font-medium text-[#5C5753]">
+        <div className="mx-auto mt-2.5 flex max-w-5xl flex-wrap items-center gap-2.5 text-xs font-medium text-[#5C5753]">
           <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#E3DBD0] bg-[#FAF7F2] px-2.5 py-1">
             <Camera className="h-3.5 w-3.5 text-[#4B2E24]" aria-hidden="true" />
             <span>
@@ -1139,9 +2011,9 @@ export function App() {
 
         {!isOnline && (
           <p className="mx-auto mt-2.5 max-w-5xl rounded-xl border border-[#4B2E24]/30 bg-[#E9E0D2] px-3.5 py-2 text-sm text-[#252322]">
-            Detailed Gemini scene understanding requires internet connectivity. Local
-            continuous object, walk-mode obstacle alerts, and familiar face matching
-            continue offline once models are loaded.
+            Detailed Gemini scene understanding and Google Contacts sync require
+            internet connectivity. Local object detection, Walk Mode, face
+            matching, and saved contacts continue working offline.
           </p>
         )}
       </header>
@@ -1155,13 +2027,91 @@ export function App() {
           user={auth.user}
           loading={auth.loading}
           isSupabaseBackend={auth.isSupabaseBackend}
+          googleContactsAuthorized={
+            auth.googleContactsAuthorized &&
+            !contactsState.needsGoogleContactsAuth
+          }
+          syncingGoogle={contactsState.syncingGoogle}
+          syncMetadata={contactsState.syncMetadata}
           authError={auth.authError}
           authNotice={auth.authNotice}
+          onGoogleLogin={auth.loginWithGoogle}
+          onSyncGoogleContacts={() => {
+            if (contactsState.needsGoogleContactsAuth) {
+              return auth.loginWithGoogle({
+                includeContactsScope: true,
+                promptConsent: true,
+              });
+            }
+            return handleSyncGoogleContacts(true);
+          }}
           onRegister={auth.register}
           onLogin={auth.login}
-          onLogout={auth.logout}
+          onLogout={async () => {
+            await auth.logout();
+            setCurrentView('HOME');
+            if (typeof window !== 'undefined') {
+              window.location.hash = '';
+            }
+          }}
           onClearError={() => auth.setAuthError(null)}
         />
+
+        {contactsState.error && (
+          <section
+            role="alert"
+            aria-label="Google Contacts sync status"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#252322] bg-[#362019] p-4 text-sm font-medium text-white shadow-sm"
+          >
+            <p className="flex-1">{contactsState.error}</p>
+            {auth.isSupabaseBackend && (
+              <button
+                type="button"
+                onClick={() =>
+                  void auth.loginWithGoogle({
+                    includeContactsScope: true,
+                    promptConsent: true,
+                  })
+                }
+                className="min-h-10 rounded-xl bg-white px-4 py-2 text-sm font-semibold text-[#252322] hover:bg-[#FAF7F2]"
+              >
+                Reconnect Google Contacts
+              </button>
+            )}
+          </section>
+        )}
+
+        {/* Active Multi-Turn Assistant Dialog Banner */}
+        {dialogContext.type !== 'IDLE' && (
+          <section
+            aria-live="polite"
+            aria-label="Active voice conversation"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-[#4B2E24] bg-[#E9E0D2] p-4 shadow-sm"
+          >
+            <div>
+              <p className="text-xs font-bold uppercase tracking-wide text-[#4B2E24]">
+                Voice Conversation Active — Speak naturally (no need to repeat
+                “Kural”)
+              </p>
+              <p className="mt-1 text-base font-semibold text-[#252322]">
+                {liveAnnouncement || 'Listening for your reply…'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                cancelFollowUpRef.current();
+                setDialogContext(IDLE_CONVERSATION_CONTEXT);
+                registration.cancelRegistration();
+                announce('Cancelled.', true, 'high');
+              }}
+              className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-[#362019] px-4 py-2 text-sm font-semibold text-white hover:bg-[#4B2E24]"
+            >
+              <XCircle className="h-4 w-4" aria-hidden="true" />
+              <span>Cancel</span>
+            </button>
+          </section>
+        )}
 
         <CallBanner
           pendingCall={pendingCall}
@@ -1181,7 +2131,7 @@ export function App() {
               lastDialedUri: null,
               statusMessage: promptMsg,
             });
-            announce(promptMsg, true, 'high');
+            askUserWithFollowUp(promptMsg);
           }}
           onDismiss={() => setPendingCall(INITIAL_CALL_STATE)}
         />
@@ -1248,7 +2198,9 @@ export function App() {
               error={speech.error}
               isProcessing={isProcessing}
               hasFrameOrActiveCamera={
-                canDescribe || registration.regState === 'NAMING'
+                canDescribe ||
+                registration.regState === 'NAMING' ||
+                dialogContext.type !== 'IDLE'
               }
               onStartListening={speech.startListening}
               onStopListening={speech.stopListening}
@@ -1256,7 +2208,10 @@ export function App() {
                 speech.toggleWakeWord();
                 void refreshPermissions();
               }}
-              onChangeWakeWordMode={speech.setWakeWordMode}
+              onChangeWakeWordMode={(mode) => {
+                speech.setWakeWordMode(mode);
+                handlePersistPreferences({ wakeWordMode: mode });
+              }}
               onCalibrateKural={() => void speech.recordKuralCalibration()}
               onClearCalibration={() => void speech.clearKuralCalibration()}
               onSubmitQuestion={(q) => void handleSubmitQuestion(q)}
@@ -1281,11 +2236,14 @@ export function App() {
           </div>
         </div>
 
-        {/* Personal Contact Vault & Familiar Face Enrollment */}
         <FaceRegistrationPanel
-          userId={auth.user?.id ?? null}
+          userId={auth.user.id}
           contacts={contactsState.contacts}
           contactsError={contactsState.error}
+          syncMetadata={contactsState.syncMetadata}
+          syncingGoogle={contactsState.syncingGoogle}
+          googleContactsAuthorized={auth.googleContactsAuthorized}
+          isSupabaseBackend={auth.isSupabaseBackend}
           regState={registration.regState}
           requiredSamples={registration.requiredSamples}
           samplesCollected={registration.samplesCollected}
@@ -1305,7 +2263,10 @@ export function App() {
           recognitionEnabled={recognitionEnabled}
           onToggleRecognition={setRecognitionEnabled}
           recognitionThreshold={recognitionThreshold}
-          onChangeThreshold={setRecognitionThreshold}
+          onChangeThreshold={(val) => {
+            setRecognitionThreshold(val);
+            handlePersistPreferences({ threshold: val });
+          }}
           lastRecognitionMatch={perception.lastRecognitionMatch}
           recognitionError={perception.recognitionError}
           onSaveContactOnly={async (input) => {
@@ -1316,6 +2277,13 @@ export function App() {
             void registration.startRegistration(opts)
           }
           onCancelEnrollment={registration.cancelRegistration}
+          onSyncGoogleContacts={() => handleSyncGoogleContacts(true)}
+          onConnectGoogleContacts={() =>
+            auth.loginWithGoogle({
+              includeContactsScope: true,
+              promptConsent: true,
+            })
+          }
           onSubmitPostCaptureDetails={(details) =>
             void registration.submitContactDetailsAndSave(details)
           }
@@ -1342,7 +2310,6 @@ export function App() {
           onCallContact={startCallByContactRecord}
         />
 
-        {/* Audio Output & Conversation */}
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
           <AudioControls
             supported={tts.supported}
@@ -1361,7 +2328,10 @@ export function App() {
             }}
             onStopSpeech={tts.stop}
             onReplayLast={tts.replayLast}
-            onUpdateSettings={tts.updateSettings}
+            onUpdateSettings={(patch) => {
+              tts.updateSettings(patch);
+              handlePersistPreferences({});
+            }}
           />
 
           <ChatInterface
@@ -1372,7 +2342,6 @@ export function App() {
           />
         </div>
 
-        {/* Continuous Local On-Device Computer Vision Panels */}
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
           <ObjectDetectionPanel
             modelState={
@@ -1403,15 +2372,6 @@ export function App() {
           />
         </div>
       </main>
-
-      <footer className="border-t border-[#E3DBD0] bg-white px-4 py-6 text-center text-sm text-[#5C5753]">
-        <p className="mx-auto max-w-3xl">
-          SightMate Prototype — Walk Mode obstacle tracking and ArcFace
-          familiar-person recognition run locally in Web Workers. Registered facial
-          embeddings are AES-GCM encrypted in IndexedDB and never uploaded to
-          cloud services.
-        </p>
-      </footer>
     </div>
   );
 }
